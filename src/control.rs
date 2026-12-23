@@ -6,10 +6,23 @@
 use crate::midi::{MidiListener, MidiMessage, MidiOutput};
 use crate::pipewire_control::PipeWireController;
 use log::{info, warn};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Cap on queued console messages — bounds memory if the GUI window stays closed for a
+/// long time while MIDI activity keeps happening in the background.
+const CONSOLE_LOG_CAPACITY: usize = 300;
+
+fn push_console(log: &Arc<Mutex<VecDeque<String>>>, message: String) {
+    if let Ok(mut log) = log.lock() {
+        log.push_back(message);
+        while log.len() > CONSOLE_LOG_CAPACITY {
+            log.pop_front();
+        }
+    }
+}
 
 const MIDI_TO_PERCENT_FACTOR: f32 = 100.0 / 127.0;
 const MIDI_FAST_MOVE_DELTA_PERCENT: u8 = 2;
@@ -42,9 +55,41 @@ pub struct SharedFaderState {
     pub app_muted_volume: Vec<u8>,
 }
 
+impl SharedFaderState {
+    /// Mutes (remembering the level) or unmutes (restoring it) one fader. Returns the new
+    /// muted flag and fader value, or `None` if `idx` is out of range.
+    fn toggle_mute(&mut self, is_sink: bool, idx: usize) -> Option<(bool, u8)> {
+        let (muted, value, saved) = if is_sink {
+            (
+                &mut self.system_muted,
+                &mut self.system_fader_values,
+                &mut self.system_muted_volume,
+            )
+        } else {
+            (
+                &mut self.app_muted,
+                &mut self.app_fader_values,
+                &mut self.app_muted_volume,
+            )
+        };
+        let (muted, value, saved) = (
+            muted.get_mut(idx)?,
+            value.get_mut(idx)?,
+            saved.get_mut(idx)?,
+        );
+        if *muted {
+            *value = *saved;
+        } else {
+            *saved = *value;
+            *value = 0;
+        }
+        *muted = !*muted;
+        Some((*muted, *value))
+    }
+}
+
 /// CC routing table the control thread uses to interpret incoming MIDI. Rebuilt whenever
-/// settings are saved (see `crate::app::build_cc_mapping`, which both the GUI and this
-/// module's caller use so they can't drift apart).
+/// settings are saved (see `crate::app`'s `control_mapping`).
 pub struct ControlMapping {
     pub cc_mapping: HashMap<u8, String>,
     pub cc_types: HashMap<u8, bool>,
@@ -53,13 +98,11 @@ pub struct ControlMapping {
     pub mute_button_mapping: HashMap<u8, u8>,
 }
 
-/// Builds routing tables straight from the UI's `(cc, name)` lists — used for live,
-/// unsaved-to-disk mapping updates (auto-assign, in-place edits) where going through a
-/// full `Config` round-trip would be overkill.
+/// Builds the fader routing tables from `(cc, name)` lists. Mute buttons are left empty for
+/// the caller to fill in.
 pub fn control_mapping_from_lists(
     sinks: &[(u8, String)],
     applications: &[(u8, String)],
-    mute_buttons: &[(u8, u8)],
 ) -> ControlMapping {
     let mut cc_mapping = HashMap::new();
     let mut cc_types = HashMap::new();
@@ -76,24 +119,36 @@ pub fn control_mapping_from_lists(
         cc_types.insert(*cc, false);
         cc_to_app_index.insert(*cc, i);
     }
-    let mute_button_mapping = mute_buttons.iter().copied().collect();
 
     ControlMapping {
         cc_mapping,
         cc_types,
         cc_to_sink_index,
         cc_to_app_index,
-        mute_button_mapping,
+        mute_button_mapping: HashMap::new(),
     }
 }
 
 pub enum UiInputEvent {
     /// A fader was dragged in the GUI; apply it exactly like a hardware move would.
-    SliderChanged { is_sink: bool, cc: u8, fader_value: u8 },
+    SliderChanged {
+        is_sink: bool,
+        cc: u8,
+        fader_value: u8,
+    },
+    /// A saved preset was recalled; applies each (cc, fader_value) pair the same way a
+    /// `SliderChanged` would, just as a batch. `is_sink` isn't stored in the preset
+    /// itself — it's looked up per-cc from the current mapping when applied.
+    ApplyPreset(Vec<(u8, u8)>),
+    /// The mute button on a channel strip; same effect as the hardware button.
+    ToggleMute {
+        target_cc: u8,
+    },
     UpdateMapping(ControlMapping),
     UpdateSettings {
         debounce_ms: u32,
         logging_enabled: bool,
+        log_fader_events: bool,
         volume_curve: String,
     },
 }
@@ -114,12 +169,41 @@ pub struct ControlHandle {
     pub midi_connected: Arc<AtomicBool>,
     pub midi_output_connected: Arc<AtomicBool>,
     pub midi_reconnect_count: Arc<AtomicU32>,
+    /// MIDI/mute activity messages, queued here since the control thread runs whether or
+    /// not a GUI window exists — the GUI drains this each frame into its Console tab.
+    pub console_log: Arc<Mutex<VecDeque<String>>>,
     ui_input_tx: mpsc::Sender<ThreadInput>,
     // Kept alive for the life of the process so the MIDI listener's sender stays open.
-    _midi_listener: Arc<MidiListener>,
+    _midi_listener: Option<Arc<MidiListener>>,
 }
 
 impl ControlHandle {
+    /// A handle with no control thread or MIDI device behind it, for rendering tests.
+    #[cfg(test)]
+    pub fn detached(shared_fader: SharedFaderState) -> Self {
+        Self {
+            shared_fader: Arc::new(Mutex::new(shared_fader)),
+            pipewire: Arc::new(Mutex::new(PipeWireController::new("master_sink"))),
+            audio_failure_count: Default::default(),
+            last_runtime_error: Default::default(),
+            midi_connected: Arc::new(AtomicBool::new(true)),
+            midi_output_connected: Arc::new(AtomicBool::new(true)),
+            midi_reconnect_count: Default::default(),
+            console_log: Default::default(),
+            ui_input_tx: mpsc::channel().0,
+            _midi_listener: None,
+        }
+    }
+
+    /// Drains every console message queued since the last call. The GUI should call this
+    /// once per frame and feed the results into its own console log.
+    pub fn drain_console_log(&self) -> Vec<String> {
+        self.console_log
+            .lock()
+            .map(|mut log| log.drain(..).collect())
+            .unwrap_or_default()
+    }
+
     pub fn send_slider_changed(&self, is_sink: bool, cc: u8, fader_value: u8) {
         let _ = self
             .ui_input_tx
@@ -130,18 +214,37 @@ impl ControlHandle {
             }));
     }
 
+    pub fn send_apply_preset(&self, values: Vec<(u8, u8)>) {
+        let _ = self
+            .ui_input_tx
+            .send(ThreadInput::Ui(UiInputEvent::ApplyPreset(values)));
+    }
+
+    pub fn send_toggle_mute(&self, target_cc: u8) {
+        let _ = self
+            .ui_input_tx
+            .send(ThreadInput::Ui(UiInputEvent::ToggleMute { target_cc }));
+    }
+
     pub fn send_update_mapping(&self, mapping: ControlMapping) {
         let _ = self
             .ui_input_tx
             .send(ThreadInput::Ui(UiInputEvent::UpdateMapping(mapping)));
     }
 
-    pub fn send_update_settings(&self, debounce_ms: u32, logging_enabled: bool, volume_curve: String) {
+    pub fn send_update_settings(
+        &self,
+        debounce_ms: u32,
+        logging_enabled: bool,
+        log_fader_events: bool,
+        volume_curve: String,
+    ) {
         let _ = self
             .ui_input_tx
             .send(ThreadInput::Ui(UiInputEvent::UpdateSettings {
                 debounce_ms,
                 logging_enabled,
+                log_fader_events,
                 volume_curve,
             }));
     }
@@ -186,12 +289,7 @@ fn spawn_audio_worker(
     std::thread::spawn(move || {
         let mut pending: HashMap<(bool, String), AudioUpdateCommand> = HashMap::new();
 
-        loop {
-            let first_cmd = match rx.recv() {
-                Ok(cmd) => cmd,
-                Err(_) => break,
-            };
-
+        while let Ok(first_cmd) = rx.recv() {
             pending.insert((first_cmd.is_sink, first_cmd.target.clone()), first_cmd);
 
             while let Ok(cmd) = rx.try_recv() {
@@ -318,6 +416,7 @@ struct ControlThread {
     mapping: ControlMapping,
     debounce_ms: u32,
     logging_enabled: bool,
+    log_fader_events: bool,
     volume_curve: String,
     curve: CurveState,
     shared_fader: Arc<Mutex<SharedFaderState>>,
@@ -329,6 +428,7 @@ struct ControlThread {
     audio_failure_count: Arc<AtomicU64>,
     last_runtime_error: Arc<Mutex<Option<String>>>,
     last_midi_output_reconnect: Instant,
+    console_log: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl ControlThread {
@@ -351,22 +451,31 @@ impl ControlThread {
                 self.midi_reconnect_count.fetch_add(1, Ordering::Relaxed);
                 if self.logging_enabled {
                     info!("MIDI device connected");
+                    push_console(&self.console_log, "MIDI device connected".to_string());
                 }
             }
             MidiMessage::Disconnected => {
                 self.midi_connected.store(false, Ordering::Relaxed);
                 if self.logging_enabled {
                     warn!("MIDI device disconnected — reconnecting...");
+                    push_console(
+                        &self.console_log,
+                        "MIDI device disconnected — reconnecting...".to_string(),
+                    );
                 }
             }
             MidiMessage::ControlChange { cc, value } => {
-                if self.logging_enabled {
+                if self.logging_enabled && self.log_fader_events {
                     info!("MIDI CC{} -> value: {}", cc, value);
+                    push_console(
+                        &self.console_log,
+                        format!("MIDI CC{} -> value: {}", cc, value),
+                    );
                 }
 
                 if let Some(&target_cc) = self.mapping.mute_button_mapping.get(&cc) {
                     if value > 0 {
-                        self.handle_mute_button(cc, target_cc);
+                        self.toggle_mute(Some(cc), target_cc);
                     }
                     return;
                 }
@@ -375,13 +484,14 @@ impl ControlThread {
                     return;
                 }
 
-                let percent = match self
-                    .curve
-                    .map_midi_value_to_percent(cc, value, &self.volume_curve)
-                {
-                    Some(p) => p,
-                    None => return,
-                };
+                let percent =
+                    match self
+                        .curve
+                        .map_midi_value_to_percent(cc, value, &self.volume_curve)
+                    {
+                        Some(p) => p,
+                        None => return,
+                    };
 
                 let now = Instant::now();
                 if !self.curve.should_update(cc, percent, self.debounce_ms, now) {
@@ -424,112 +534,146 @@ impl ControlThread {
         }
     }
 
-    fn handle_mute_button(&mut self, button_cc: u8, target_cc: u8) {
-        let is_sink = self.mapping.cc_types.get(&target_cc).copied().unwrap_or(true);
-        let target = self.mapping.cc_mapping.get(&target_cc).cloned();
-
+    fn toggle_mute(&mut self, button_cc: Option<u8>, target_cc: u8) {
+        let is_sink = self
+            .mapping
+            .cc_types
+            .get(&target_cc)
+            .copied()
+            .unwrap_or(true);
         let idx = if is_sink {
-            self.mapping.cc_to_sink_index.get(&target_cc).copied()
+            self.mapping.cc_to_sink_index.get(&target_cc)
         } else {
-            self.mapping.cc_to_app_index.get(&target_cc).copied()
+            self.mapping.cc_to_app_index.get(&target_cc)
         };
-        let Some(idx) = idx else { return };
-
-        let mut shared_guard = match self.shared_fader.lock() {
-            Ok(shared) => shared,
+        let Some(&idx) = idx else {
+            if self.logging_enabled {
+                let msg = format!("Mute target CC{target_cc} isn't mapped to a sink or app");
+                warn!("{}", msg);
+                push_console(&self.console_log, msg);
+            }
+            return;
+        };
+        let toggled = match self.shared_fader.lock() {
+            Ok(mut shared) => shared.toggle_mute(is_sink, idx),
             Err(_) => return,
         };
-        let shared: &mut SharedFaderState = &mut shared_guard;
-
-        let (muted_slot, value_slot, muted_volume_slot) = if is_sink {
-            (
-                shared.system_muted.get_mut(idx),
-                shared.system_fader_values.get_mut(idx),
-                shared.system_muted_volume.get_mut(idx),
-            )
-        } else {
-            (
-                shared.app_muted.get_mut(idx),
-                shared.app_fader_values.get_mut(idx),
-                shared.app_muted_volume.get_mut(idx),
-            )
-        };
-        let (Some(muted), Some(value), Some(muted_volume)) = (muted_slot, value_slot, muted_volume_slot)
-        else {
+        let Some((muted, fader_value)) = toggled else {
             return;
         };
 
-        let (percent, new_muted) = if *muted {
-            // Unmute: restore the last percent actually sent to pactl (curve-adjusted)
-            // rather than re-deriving it linearly from the raw fader position, which
-            // would lose the curve under non-linear volume curve modes.
-            let previous_volume = *muted_volume;
-            *value = previous_volume;
-            let percent = self
-                .curve
+        // Restore the last percent actually sent to pactl rather than re-deriving it from
+        // the fader position, which would lose non-linear volume curves.
+        let percent = if muted {
+            0
+        } else {
+            self.curve
                 .last_volume_values
                 .get(&target_cc)
                 .copied()
-                .unwrap_or_else(|| ((previous_volume as f32) * MIDI_TO_PERCENT_FACTOR) as u8);
-            (percent, false)
-        } else {
-            *muted_volume = *value;
-            *value = 0;
-            (0, true)
+                .unwrap_or((fader_value as f32 * MIDI_TO_PERCENT_FACTOR) as u8)
         };
-        *muted = new_muted;
-        drop(shared_guard);
 
-        if new_muted {
-            self.midi_output.light_button(button_cc);
-        } else {
-            self.midi_output.unlight_button(button_cc);
+        if let Some(button_cc) = button_cc {
+            if muted {
+                self.midi_output.light_button(button_cc);
+            } else {
+                self.midi_output.unlight_button(button_cc);
+            }
         }
 
         if self.logging_enabled {
-            info!("CC{} {}", target_cc, if new_muted { "muted" } else { "unmuted" });
+            let msg = format!(
+                "CC{} {}",
+                target_cc,
+                if muted { "muted" } else { "unmuted" }
+            );
+            info!("{}", msg);
+            push_console(&self.console_log, msg);
         }
 
+        if let Some(target) = self.mapping.cc_mapping.get(&target_cc).cloned() {
+            let context = if muted { "Mute" } else { "Unmute restore" };
+            self.send_audio_update(target, percent, is_sink, context);
+        }
+    }
+
+    /// Applies a fader change that originated in the GUI (a drag, or a recalled preset
+    /// entry) exactly like a hardware move would: updates curve state, writes the new
+    /// value into `shared_fader` (so the display stays correct — nothing else does this
+    /// for UI-originated changes, unlike hardware moves), and sends the audio update.
+    fn apply_ui_fader_change(&mut self, is_sink: bool, cc: u8, fader_value: u8) {
+        let percent = ((fader_value as f32) * MIDI_TO_PERCENT_FACTOR) as u8;
+        self.curve.last_volume_values.insert(cc, percent);
+        self.curve
+            .inertia_smoothed_percent
+            .insert(cc, percent as f32);
+        self.curve.soft_takeover_armed.insert(cc, false);
+
+        if let Ok(mut shared) = self.shared_fader.lock() {
+            if is_sink {
+                if let Some(&idx) = self.mapping.cc_to_sink_index.get(&cc) {
+                    if idx < shared.system_fader_values.len() {
+                        shared.system_fader_values[idx] = fader_value;
+                    }
+                }
+            } else if let Some(&idx) = self.mapping.cc_to_app_index.get(&cc) {
+                if idx < shared.app_fader_values.len() {
+                    shared.app_fader_values[idx] = fader_value;
+                }
+            }
+        }
+
+        let target = self.mapping.cc_mapping.get(&cc).cloned();
         if let Some(target) = target {
             self.send_audio_update(
                 target,
                 percent,
                 is_sink,
-                if new_muted {
-                    if is_sink { "Sink mute" } else { "App mute" }
-                } else if is_sink {
-                    "Sink unmute restore"
+                if is_sink {
+                    "UI sink volume update"
                 } else {
-                    "App unmute restore"
+                    "UI app volume update"
                 },
             );
+        }
+        if self.logging_enabled && self.log_fader_events {
+            let msg = format!("UI Slider CC{}: {}", cc, percent);
+            info!("{}", msg);
+            push_console(&self.console_log, msg);
         }
     }
 
     fn handle_ui_event(&mut self, event: UiInputEvent) {
         match event {
-            UiInputEvent::SliderChanged { is_sink, cc, fader_value } => {
-                let percent = ((fader_value as f32) * MIDI_TO_PERCENT_FACTOR) as u8;
-                self.curve.last_volume_values.insert(cc, percent);
-                self.curve.inertia_smoothed_percent.insert(cc, percent as f32);
-                self.curve.soft_takeover_armed.insert(cc, false);
-
-                let target = self.mapping.cc_mapping.get(&cc).cloned();
-                if let Some(target) = target {
-                    self.send_audio_update(
-                        target,
-                        percent,
-                        is_sink,
-                        if is_sink {
-                            "UI sink volume update"
-                        } else {
-                            "UI app volume update"
-                        },
-                    );
+            UiInputEvent::SliderChanged {
+                is_sink,
+                cc,
+                fader_value,
+            } => {
+                self.apply_ui_fader_change(is_sink, cc, fader_value);
+            }
+            UiInputEvent::ApplyPreset(values) => {
+                let count = values.len();
+                for (cc, fader_value) in values {
+                    let is_sink = self.mapping.cc_types.get(&cc).copied().unwrap_or(true);
+                    self.apply_ui_fader_change(is_sink, cc, fader_value);
                 }
                 if self.logging_enabled {
-                    info!("UI Slider CC{}: {}", cc, percent);
+                    let msg = format!("Preset applied ({} fader(s))", count);
+                    info!("{}", msg);
+                    push_console(&self.console_log, msg);
                 }
+            }
+            UiInputEvent::ToggleMute { target_cc } => {
+                // Look up the hardware button so its LED follows an on-screen mute.
+                let button_cc = self
+                    .mapping
+                    .mute_button_mapping
+                    .iter()
+                    .find(|(_, &fader)| fader == target_cc)
+                    .map(|(&button, _)| button);
+                self.toggle_mute(button_cc, target_cc);
             }
             UiInputEvent::UpdateMapping(mapping) => {
                 self.mapping = mapping;
@@ -537,8 +681,10 @@ impl ControlThread {
             UiInputEvent::UpdateSettings {
                 debounce_ms,
                 logging_enabled,
+                log_fader_events,
                 volume_curve,
             } => {
+                self.log_fader_events = log_fader_events;
                 self.debounce_ms = debounce_ms;
                 self.logging_enabled = logging_enabled;
                 self.volume_curve = volume_curve;
@@ -564,6 +710,7 @@ pub fn start(
     mapping: ControlMapping,
     debounce_ms: u32,
     logging_enabled: bool,
+    log_fader_events: bool,
     volume_curve: String,
     initial_fader_state: SharedFaderState,
     default_sink: &str,
@@ -605,11 +752,13 @@ pub fn start(
     let shared_fader = Arc::new(Mutex::new(initial_fader_state));
     let midi_connected = Arc::new(AtomicBool::new(false));
     let midi_reconnect_count = Arc::new(AtomicU32::new(0));
+    let console_log = Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_LOG_CAPACITY)));
 
     let mut thread = ControlThread {
         mapping,
         debounce_ms,
         logging_enabled,
+        log_fader_events,
         volume_curve,
         curve: CurveState::default(),
         shared_fader: shared_fader.clone(),
@@ -621,6 +770,7 @@ pub fn start(
         audio_failure_count: audio_failure_count.clone(),
         last_runtime_error: last_runtime_error.clone(),
         last_midi_output_reconnect: Instant::now(),
+        console_log: console_log.clone(),
     };
 
     std::thread::spawn(move || loop {
@@ -640,7 +790,29 @@ pub fn start(
         midi_connected,
         midi_output_connected,
         midi_reconnect_count,
+        console_log,
         ui_input_tx: unified_tx,
-        _midi_listener: Arc::new(midi_listener),
+        _midi_listener: Some(Arc::new(midi_listener)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_mute_restores_previous_level() {
+        let mut state = SharedFaderState {
+            system_fader_values: vec![90],
+            system_muted: vec![false],
+            system_muted_volume: vec![0],
+            app_fader_values: vec![40],
+            app_muted: vec![false],
+            app_muted_volume: vec![0],
+        };
+        assert_eq!(state.toggle_mute(true, 0), Some((true, 0)));
+        assert_eq!(state.app_fader_values, [40], "other faders are untouched");
+        assert_eq!(state.toggle_mute(true, 0), Some((false, 90)));
+        assert_eq!(state.toggle_mute(false, 5), None);
     }
 }

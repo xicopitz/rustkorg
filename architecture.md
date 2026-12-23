@@ -1,227 +1,170 @@
-# Korg MIDI Volume Controller - Architecture
+# Architecture
 
-## Goal
+nanoKontrol2 Volume Controller maps the faders and buttons of a Korg nanoKONTROL2 to PipeWire volumes. This document is for people changing the code; the [README](README.md) covers installing and using it.
 
-Control PipeWire audio volume using faders and buttons on a **Korg nanoKontrol2 MIDI controller**. The application provides real-time bidirectional communication between the hardware device and the system's audio server, with a rich GUI featuring volume faders, mute controls, a spectrum analyzer, and a waterfall display.
+Two ideas shape the design:
 
-## Architecture Overview
+1. **The hardware must work without a window.** MIDI and audio run on their own threads. The window can close to the tray and reopen without touching them.
+2. **The UI thread never waits for `pactl`.** Every audio command and query runs somewhere else.
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         eframe/egui UI                              │
-│  ┌──────────────┐  ┌─────────────┐  ┌─────────────┐                 │
-│  │  Control     │  │  Console    │  │  Settings   │                 │
-│  │  Tab         │  │  Tab        │  │  Tab        │                 │
-│  │              │  │             │  │             │                 │
-│  │  Spectrum    │  │  MIDI Logs  │  │  MIDI Map   │                 │
-│  │  Analyzer    │  │  Events     │  │  Audio Cfg  │                 │
-│  │  + Waterfall │  │             │  │  UI Cfg     │                 │
-│  └──────┬───────┘  └─────────────┘  └──────┬──────┘                 │
-│         │                                  │                        │
-│         ▼                                  ▼                        │
-│  ┌──────────────────────────────────────────────────┐               │
-│  │              MidiVolumeApp (app.rs)              │               │
-│  │  - MIDI message processing                       │               │
-│  │  - Volume change dispatch (thread-per-action)    │               │
-│  │  - Mute toggle logic                             │               │
-│  │  - Audio availability checks + input counts      │               │
-│  │  - Settings save + hot-reload (no restart)       │               │
-│  └───────┬──────────────────────┬───────────────────┘               │
-│          │                      │                                   │
-│          ▼                      ▼                                   │
-│  ┌───────────────┐    ┌──────────────────┐                          │
-│  │  MidiListener │    │ MidiOutput       │                          │
-│  │  (midi.rs)    │    │ (LED feedback)   │                          │
-│  │               │    │                  │                          │
-│  │  nanoKontrol2 │    │  CC → LED on/off │                          │
-│  │  CC input     │    │                  │                          │
-│  └───────────────┘    └──────────────────┘                          │
-│                                                                     │
-│  ┌───────────────────────────────────────────────┐                  │
-│  │           PipeWireController                  │                  │
-│  │           (pipewire_control.rs)               │                  │
-│  │                                               │                  │
-│  │  default_sink_name — filter apps by sink      │                  │
-│  │  get_sink_index() — resolve sink name → index │                  │
-│  │  get_matching_app_inputs() — ALL inputs on    │                  │
-│  │    default sink matching an app name          │                  │
-│  │  set_volume_for_app — sets volume on ALL      │                  │
-│  │    matching inputs (not just first)           │                  │
-│  │  fetch_app_volume — returns average volume    │                  │
-│  │  get_app_input_count — count of matching input│                  │
-│  │  Volume cache with TTL                        │                  │
-│  └───────────────────────────────────────────────┘                  │
-│                                                                     │
-│  ┌───────────────────────────────────────────────┐                  │
-│  │            SpectrumAnalyzer                   │                  │
-│  │            (spectrum.rs)                      │                  │
-│  │                                               │                  │
-│  │  PulseAudio simple API (stereo capture)       │                  │
-│  │  FFT (rustfft, 512-point, Hanning window)     │                  │
-│  │  32 logarithmic frequency bands (20Hz-20kHz)  │                  │
-│  └───────────────────────────────────────────────┘                  │
-└─────────────────────────────────────────────────────────────────────┘
+## Overview
+
+```mermaid
+flowchart TB
+    device(["nanoKONTROL2"])
+    pw(["PipeWire, through pactl"])
+
+    subgraph ui["Main thread, GPUI"]
+        views["Shell and pages<br/>ui.rs, panels/"]
+        state["AppState<br/>app.rs"]
+        views -- edits --> state
+        state -- renders --> views
+    end
+
+    subgraph backend["Background threads"]
+        midi["MIDI listener<br/>midi.rs"]
+        control["Control thread<br/>control.rs"]
+        worker["Audio worker<br/>control.rs"]
+        spectrum["Spectrum analyser<br/>spectrum.rs"]
+    end
+
+    device -- CC messages --> midi --> control
+    control -- button LEDs --> device
+    state -- UiInputEvent --> control
+    control -- SharedFaderState --> state
+    control -- volume changes --> worker --> pw
+    pw -- streams and sinks --> state
+    pw -- monitor audio --> spectrum --> views
 ```
 
-## Module Structure
+## Where things live
 
-### `src/main.rs`
-Entry point. Loads configuration, initializes logging, creates the eframe window, and instantiates `MidiVolumeApp`.
+| File | Responsibility |
+|---|---|
+| `main.rs` | Start-up order: config, logging, control thread, tray, then the GPUI app |
+| `app.rs` | `AppState`: live config, channels, health, log, presets and PipeWire queries |
+| `control.rs` | Control thread and audio worker: debounce, volume curves, mute, CC mapping |
+| `midi.rs` | MIDI input with reconnect, and LED output |
+| `pipewire_control.rs` | Every volume, stream and sink call to `pactl`, and parsing its output |
+| `spectrum.rs` | Audio capture and FFT |
+| `config.rs` | Config types, validation, reading and writing TOML |
+| `tray.rs` | Tray icon and menu |
+| `ui.rs` | Opening and closing the window; `Shell` with title bar, page icons and status bar |
+| `ui/tests.rs` | Offscreen tests that click through and render the real window |
+| `panels/control.rs` | Mixer page: channel strips and preset picker |
+| `panels/visualizer.rs` | Spectrum bars, peak markers, waterfall and colour palettes |
+| `panels/graph.rs` | Routing page: apps → sinks → hardware |
+| `panels/console.rs` | Console page |
+| `panels/settings.rs` | Settings page: Mappings, Presets, Display, Audio, System |
+| `panels/theme.rs`, `panels/themes.json` | The five themes; views take colours from `cx.theme()` |
 
-### `src/app.rs` — Core Application State
-The central orchestrator (`MidiVolumeApp`). Implements `eframe::App` and manages:
-- **MIDI input channel** (`mpsc::Receiver<MidiMessage>`) from `MidiListener`
-- **MIDI output** (`MidiOutput`) for LED feedback on buttons
-- **PipeWire controller** (`Arc<Mutex<PipeWireController>>`) shared across threads
-- **CC mapping** — maps MIDI CC numbers to audio target names (sinks or apps)
-- **Mute button mapping** — maps button CCs to their target fader CCs
-- **Spectrum analyzer** — runs in a separate thread, provides frequency data to the UI
-- **Debounce logic** — prevents excessive volume updates from rapid MIDI events
-- **Availability checks** — periodically verifies that configured apps are still producing audio, populates input counts
-- **Hot-reload** — settings are saved and reloaded immediately without restart; visibility/ordering arrays are reset to match new config size
+## Threads
 
-Key flows:
-1. `update()` is called every frame by eframe
-2. Drains MIDI messages from the channel, dispatches volume changes via `thread::spawn`
-3. Processes UI slider changes from the Control tab
-4. Periodically checks audio target availability and input counts
-5. Updates spectrum data and renders the active tab
-6. Saves settings on exit if dirty; hot-reloads on explicit save
+| Thread | Lifetime | Job |
+|---|---|---|
+| Main | Process | GPUI: state, views and tray commands |
+| MIDI listener | Process | Reads the controller; looks for it again every 3 s when it is missing |
+| MIDI bridge | Process | Forwards MIDI into the control thread's channel, so that thread waits on one channel |
+| Control | Process | Handles MIDI and UI events in order |
+| Audio worker | Process | Runs the volume commands |
+| `pactl subscribe` readers | Process | Note that sinks or streams have changed |
+| Tray | Process, if enabled | Serves the tray icon over D-Bus |
+| Spectrum analyser | While the window is open and the spectrum is on | Captures audio and runs the FFT |
 
-### `src/midi.rs` — MIDI I/O
-- **`MidiListener`** — spawns a background thread that connects to the nanoKontrol2 via `midir`, parses Control Change messages (status `0xB0`), and sends them through an `mpsc` channel.
-- **`MidiOutput`** — sends CC messages back to the device to control button LEDs (mute state feedback).
+PipeWire queries for the UI are short tasks on GPUI's background executor.
 
-### `src/config.rs` — Configuration
-Defines the TOML-based configuration structure:
-- **`MidiControlsConfig`** — sinks, applications, mute button mappings (keyed by `cc_N` strings)
-- **`AudioConfig`** — volume control mode, debounce, search interval, default sink
-- **`UiConfig`** — window size, theme, spectrum settings
-- **`LoggingConfig`** — global enable, level, event filtering
+## How a volume change travels
 
-Supports primary/fallback config file loading, serialization with comments, and round-trip conversion from UI state.
+A hardware fader and an on-screen slider meet in the control thread:
 
-### `src/pipewire_control.rs` — Audio Control
-Wraps `pactl` CLI commands to control PipeWire/PulseAudio:
-- **`default_sink_name`** — sink to filter app volume operations against
-- **`get_sink_index()`** — resolves a sink name to its numeric index via `pactl list sinks`
-- **`get_matching_app_inputs()`** — finds ALL sink inputs that match both the app name AND the default sink. Returns `Vec<(input_index, volume)>`
-- **Sink volume** — `set-sink-volume` / `get-sink-volume` by sink name
-- **Application volume** — `set-sink-input-volume` on ALL matching inputs (not just the first). Matches `application.name` or `application.process.binary` in `list sink-inputs`
-- **`fetch_app_volume`** — returns the average volume across all matching inputs
-- **Availability check** — delegates to `get_matching_app_inputs()`
-- **`get_app_input_count()`** — returns count of matching sink inputs for an app
-- **Volume cache** — per-target cache with 1-second TTL to avoid redundant `pactl` invocations
-- **App name normalization** — strips "google ", spaces, hyphens, underscores for flexible matching
+1. The event arrives as a MIDI CC message or a `UiInputEvent`.
+2. **MIDI only:** the volume curve is applied, then debounce drops 1% changes that come too soon after the last one. Changes of 2% or more always pass. On-screen sliders skip both.
+3. The new level is written to `SharedFaderState`, which the UI reads.
+4. The audio worker gets the command. It keeps only the newest value per target, so a fast sweep doesn't queue up dozens of `pactl` calls.
 
-### `src/spectrum.rs` — Audio Spectrum Analysis
-Captures audio from a sink monitor source and performs real-time FFT analysis:
-- Uses **PulseAudio Simple API** (`libpulse-simple-binding`) for low-latency stereo capture
-- **512-point FFT** via `rustfft` with Hanning window
-- **128-sample hop size** (~2.9ms at 44100Hz) for low latency
-- **32 logarithmic frequency bands** from 20Hz to 20kHz
-- Separate left/right channel processing for stereo mode
-- Peak hold with decay (0.92 factor)
-- Runs in a dedicated background thread with stop flag
+**App faders** set every matching stream, on any sink. A stream matches when its `application.name` or `application.process.binary` contains the configured name, ignoring case, spaces, `-`, `_` and a "Google" prefix.
 
-### `src/ui.rs` — UI State
-Holds all UI-renderable state:
-- Fader values, labels, mute states, availability flags for sinks and apps
-- `app_input_count` — number of matching sink inputs per app fader
-- Console output with timestamps
-- Editable config fields (mirrored from `Config` for the Settings tab)
-- Fader visibility and display ordering
-- Spectrum data and visualizer state
-- MIDI UI reference modal state
+**Mute** sets the volume to 0 and remembers the previous level; it doesn't use PipeWire's own mute flag. `toggle_mute` serves both the hardware button and the on-screen one, so the LED follows either way.
 
-### `src/panels/` — UI Rendering
+**Levels are read from PipeWire once,** at start-up or when a target first appears. After that the app's own state counts, so volume changes made in other programs don't move the faders.
 
-| File | Purpose |
-|------|---------|
-| `mod.rs` | Re-exports panel modules |
-| `control.rs` | Control tab — spectrum visualizer, sink faders, app faders with mute indicators, volume bars, and `(N inputs)` count after CC number for app faders |
-| `console.rs` | Console tab — timestamped log messages in a scrollable view |
-| `settings.rs` | Settings tab — MIDI mappings, audio config, UI config, logging config, fader visibility/ordering |
-| `theme.rs` | Dark theme color palette constants |
-| `visualizer.rs` | Spectrum bar rendering with glow effects, peak indicators, waterfall history, and frequency/note labels |
+## How the UI stays current
 
-## Threading Model
+`AppState` belongs to the process, not to the window. `Shell` belongs to the window and owns the refresh task, so closing the window stops all UI work.
+
+Each refresh calls `AppState::tick()`, which copies `SharedFaderState` and the health counters and redraws only if something changed. It runs every 16 ms while the spectrum or Routing page is showing, otherwise every 50 ms.
+
+At most every 300 ms, `tick()` also starts a PipeWire query in the background. The query does nothing unless `pactl subscribe` reported a change or `applications_sink_search` seconds (10 by default) have passed.
+
+> [!CAUTION]
+> `PipeWireController` sits behind a `Mutex`. Take the lock in a separate statement for each query. Guards created inside one expression, such as a struct literal, all live until the statement ends, so a second `lock()` deadlocks and freezes every volume change. `pipewire_query_finishes_and_releases_the_lock` guards against this.
+
+## Closing, hiding and quitting
+
+GPUI runs with `QuitMode::Explicit`, so closing the last window doesn't end the process. `close()` in `ui.rs` decides:
+
+- **Close to tray on:** remove the window and keep running.
+- **Otherwise:** remove the window and quit.
+
+Both paths, and Quit in the tray menu, save unsaved settings first. The app ID must stay `korg-midi-volume`, because it links the window to the icon in the `.desktop` file.
+
+## Configuration
+
+The file is `~/.bin/audio/nanokontrol2/config.toml`:
+
+| Section | Holds |
+|---|---|
+| `[midi_controls.sinks]` | Fader CC → sink name |
+| `[midi_controls.applications]` | Fader CC → app name |
+| `[midi_controls.mute_buttons]` | Button CC → fader CC |
+| `[audio]` | Volume curve, debounce, search interval |
+| `[ui]` | Window, theme, spectrum, tray, fader order and visibility |
+| `[logging]` | Log level and what gets logged |
+| `[[presets]]` | Named fader levels |
+
+- `AppState.config` is the live copy. `edit()` changes it and marks it unsaved.
+- Changes apply at once; **Save** writes them to the file. A renamed mapping waits until you leave the field, so audio isn't routed to a half-typed name. The tray icon setting needs a restart.
+- `to_toml_string()` writes the file by hand, with its own comments. Comments you add are lost on the next save, and **a new setting must be added there** or it won't be saved.
+- If the file is missing or can't be parsed, the app starts with defaults, and the next save replaces the file.
+- `use_pipewire`, `default_sink` and `log_device_info` are still read and written, but don't change what the app does.
+
+## Spectrum
 
 ```
-Main Thread (eframe/egui UI)
-├── MidiListener Thread (background, mpsc sender)
-├── MidiOutput (main thread, sends LED commands)
-├── PipeWireController (main thread, spawns short-lived threads per volume change)
-└── SpectrumAnalyzer Thread (background, captures audio + FFT)
+Sink monitor → stereo f32 at 44.1 kHz → 512-sample ring buffer, 128-sample hop
+  → Hann window → FFT → 32 logarithmic bands, 20 Hz–20 kHz → peak hold
+  → SpectrumData → smoothing in VisualizerState → canvas
 ```
 
-Volume changes from MIDI or UI are dispatched via `thread::spawn` to avoid blocking the UI render loop. The `PipeWireController` is wrapped in `Arc<Mutex<>>` for thread-safe access.
+Capture uses the PulseAudio Simple API. Choosing `master_sink` captures the system's default sink, whichever that is.
 
-## Data Flow
+## Audio setup outside the app
 
-### MIDI Input → Volume Change
-```
-nanoKontrol2 fader move
-  → MidiListener parses CC message
-  → mpsc channel
-  → app.rs process_midi_messages()
-  → debounced value check
-  → thread::spawn → pipewire.set_volume_for_sink/app()
-  → pactl command (ALL matching inputs for apps)
-  → UI fader updated
-```
+These files are installed by `setup.sh` and are specific to one machine (see the README's warning):
 
-### UI Slider → Volume Change
-```
-User drags slider in Control tab
-  → render_faders_tab() detects change
-  → returns changed_faders vector
-  → app.rs process_ui_slider_changes()
-  → thread::spawn → pipewire.set_volume_for_sink/app()
-  → pactl command (ALL matching inputs for apps)
+- **`sinks.sh`** creates `master_sink` and `comms_sink`, loops both into the sound card, and sets card levels and defaults.
+- **`systemd/custom-audio.service`** runs it at login. The PipeWire drop-ins start it again whenever PipeWire restarts.
+- **A sleep hook** restarts PipeWire after the computer wakes.
+
+## Testing
+
+```bash
+cargo test                                      # logic
+cargo test -- --ignored --test-threads=1        # every page, offscreen; needs a GPU
+cargo run --features driver                     # drive the real app; debug builds only
 ```
 
-### Spectrum Analysis
-```
-Sink monitor source
-  → PulseAudio Simple API (stereo, f32, 44100Hz)
-  → Ring buffer (512 samples per channel)
-  → Hanning window → FFT (512-point)
-  → 32 log-spaced frequency bands
-  → Peak hold + decay
-  → Arc<Mutex<SpectrumData>> shared with UI
-  → VisualizerState smooths via lerp each frame
-```
+With the `driver` feature and `GPUI_KIT_DRIVER=stdin`, the app reads commands such as `click label:"Settings"` from standard input. The offscreen tests don't touch PipeWire or MIDI, so check volume changes in the real app too.
 
-## Configuration File (`config.toml`)
+## Main dependencies
 
-```toml
-[midi_controls.sinks]        # CC → sink name mappings
-[midi_controls.applications]  # CC → app name mappings
-[midi_controls.mute_buttons]  # button CC → fader CC mappings
-[audio]                       # volume mode, debounce, search interval, default sink
-[ui]                          # window, theme, spectrum settings
-[logging]                     # global logging toggles
-```
+| Crate | Used for |
+|---|---|
+| `gpui-kit` | GPUI and its component library |
+| `midir` | MIDI input and output |
+| `ksni` | Tray icon |
+| `rustfft` | Spectrum FFT |
+| `libpulse-binding`, `libpulse-simple-binding` | Audio capture |
+| `serde`, `toml` | Reading the config |
 
-Config file path: `config.toml` (relative to working directory), with fallback at `~/.bin/audio/nanokontrol2/config.toml`.
-
-## External Dependencies
-
-| Dependency | Purpose |
-|------------|---------|
-| `midir` | MIDI device I/O |
-| `egui` / `eframe` | Immediate-mode GUI framework |
-| `tokio` | Async runtime (full features) |
-| `rustfft` | FFT computation for spectrum analyzer |
-| `libpulse-binding` / `libpulse-simple-binding` | PulseAudio/PipeWire audio capture |
-| `toml` / `serde` | Configuration serialization |
-| `image` | MIDI UI reference image loading |
-| `pactl` (CLI) | PipeWire volume control (external command) |
-
-## Virtual Sink Setup (`audio_sinks.sh`)
-
-The application is designed to work with virtual sinks for flexible routing:
-- `master_sink` — null sink routed to physical output, used for master volume
-- `comms_sink` — null sink for voice/chat applicationsof 
-- Both are loopbacked to the physical audio device via `module-loopback`
+At run time the app also needs `pactl`, and `setpriv` (util-linux), which makes sure `pactl subscribe` ends with the app.
