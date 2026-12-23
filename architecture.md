@@ -219,7 +219,7 @@ Config file path: `config.toml` (relative to working directory), with fallback a
 | `image` | MIDI UI reference image loading |
 | `pactl` (CLI) | PipeWire volume control (external command) |
 
-## Virtual Sink Setup (`audio_sinks.sh`)
+## Virtual Sink Setup (`sinks.sh`)
 
 The application is designed to work with virtual sinks for flexible routing:
 - `master_sink` — null sink routed to physical output, used for master volume

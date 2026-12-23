@@ -340,6 +340,23 @@ pub fn render_faders_tab(
                                         .color(theme::TEXT_SECONDARY)
                                         .size(12.0),
                                 );
+
+                                if let Some(name) = &ui_state.active_preset {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(name)
+                                                .color(theme::TEXT_PRIMARY)
+                                                .size(12.0)
+                                                .strong(),
+                                        );
+                                        ui.label(
+                                            RichText::new("🔊")
+                                                .color(theme::ACCENT_GREEN)
+                                                .size(13.0),
+                                        );
+                                    });
+                                }
                             });
 
                             if ui_state.show_device_health {

@@ -103,6 +103,10 @@ pub fn control_mapping_from_lists(
 pub enum UiInputEvent {
     /// A fader was dragged in the GUI; apply it exactly like a hardware move would.
     SliderChanged { is_sink: bool, cc: u8, fader_value: u8 },
+    /// A saved preset was recalled; applies each (cc, fader_value) pair the same way a
+    /// `SliderChanged` would, just as a batch. `is_sink` isn't stored in the preset
+    /// itself — it's looked up per-cc from the current mapping when applied.
+    ApplyPreset(Vec<(u8, u8)>),
     UpdateMapping(ControlMapping),
     UpdateSettings {
         debounce_ms: u32,
@@ -153,6 +157,12 @@ impl ControlHandle {
                 cc,
                 fader_value,
             }));
+    }
+
+    pub fn send_apply_preset(&self, values: Vec<(u8, u8)>) {
+        let _ = self
+            .ui_input_tx
+            .send(ThreadInput::Ui(UiInputEvent::ApplyPreset(values)));
     }
 
     pub fn send_update_mapping(&self, mapping: ControlMapping) {
@@ -548,29 +558,63 @@ impl ControlThread {
         }
     }
 
+    /// Applies a fader change that originated in the GUI (a drag, or a recalled preset
+    /// entry) exactly like a hardware move would: updates curve state, writes the new
+    /// value into `shared_fader` (so the display stays correct — nothing else does this
+    /// for UI-originated changes, unlike hardware moves), and sends the audio update.
+    fn apply_ui_fader_change(&mut self, is_sink: bool, cc: u8, fader_value: u8) {
+        let percent = ((fader_value as f32) * MIDI_TO_PERCENT_FACTOR) as u8;
+        self.curve.last_volume_values.insert(cc, percent);
+        self.curve.inertia_smoothed_percent.insert(cc, percent as f32);
+        self.curve.soft_takeover_armed.insert(cc, false);
+
+        if let Ok(mut shared) = self.shared_fader.lock() {
+            if is_sink {
+                if let Some(&idx) = self.mapping.cc_to_sink_index.get(&cc) {
+                    if idx < shared.system_fader_values.len() {
+                        shared.system_fader_values[idx] = fader_value;
+                    }
+                }
+            } else if let Some(&idx) = self.mapping.cc_to_app_index.get(&cc) {
+                if idx < shared.app_fader_values.len() {
+                    shared.app_fader_values[idx] = fader_value;
+                }
+            }
+        }
+
+        let target = self.mapping.cc_mapping.get(&cc).cloned();
+        if let Some(target) = target {
+            self.send_audio_update(
+                target,
+                percent,
+                is_sink,
+                if is_sink {
+                    "UI sink volume update"
+                } else {
+                    "UI app volume update"
+                },
+            );
+        }
+        if self.logging_enabled {
+            let msg = format!("UI Slider CC{}: {}", cc, percent);
+            info!("{}", msg);
+            push_console(&self.console_log, msg);
+        }
+    }
+
     fn handle_ui_event(&mut self, event: UiInputEvent) {
         match event {
             UiInputEvent::SliderChanged { is_sink, cc, fader_value } => {
-                let percent = ((fader_value as f32) * MIDI_TO_PERCENT_FACTOR) as u8;
-                self.curve.last_volume_values.insert(cc, percent);
-                self.curve.inertia_smoothed_percent.insert(cc, percent as f32);
-                self.curve.soft_takeover_armed.insert(cc, false);
-
-                let target = self.mapping.cc_mapping.get(&cc).cloned();
-                if let Some(target) = target {
-                    self.send_audio_update(
-                        target,
-                        percent,
-                        is_sink,
-                        if is_sink {
-                            "UI sink volume update"
-                        } else {
-                            "UI app volume update"
-                        },
-                    );
+                self.apply_ui_fader_change(is_sink, cc, fader_value);
+            }
+            UiInputEvent::ApplyPreset(values) => {
+                let count = values.len();
+                for (cc, fader_value) in values {
+                    let is_sink = self.mapping.cc_types.get(&cc).copied().unwrap_or(true);
+                    self.apply_ui_fader_change(is_sink, cc, fader_value);
                 }
                 if self.logging_enabled {
-                    let msg = format!("UI Slider CC{}: {}", cc, percent);
+                    let msg = format!("Preset applied ({} fader(s))", count);
                     info!("{}", msg);
                     push_console(&self.console_log, msg);
                 }

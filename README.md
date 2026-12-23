@@ -88,10 +88,10 @@ debounce_ms = 0
 
 ### Virtual Sink Setup
 
-For flexible routing, create virtual sinks with `audio_sinks.sh`:
+For flexible routing, create virtual sinks with `sinks.sh` (`setup.sh install` also runs it at login, after PipeWire restarts, and on resume):
 
 ```bash
-./audio_sinks.sh
+./sinks.sh
 ```
 
 This creates `master_sink` and `comms_sink` virtual sinks, both loopbacked to your physical audio output. Set `default_sink = "master_sink"` in config to control all app streams routed through the master sink.

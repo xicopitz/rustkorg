@@ -3,6 +3,7 @@ use crate::control::{self, ControlHandle, ControlMapping, SharedFaderState};
 use crate::spectrum::SpectrumAnalyzer;
 use crate::ui::UiState;
 use log::{info, warn};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -362,6 +363,67 @@ impl MidiVolumeApp {
         self.push_live_mapping_update();
     }
 
+    /// Recalls a saved preset by index into `cfg_presets`, applying every saved
+    /// `(cc, fader_value)` pair via the control thread's `ApplyPreset` path — same
+    /// treatment a hardware move gets, just as a batch. Mute state is untouched.
+    fn apply_preset(&mut self, idx: usize) {
+        let Some((name, values)) = self.ui_state.cfg_presets.get(idx) else {
+            return;
+        };
+        let name = name.clone();
+        self.control.send_apply_preset(values.clone());
+        self.ui_state.active_preset = Some(name.clone());
+        // Persist immediately (Apply is a complete action, unlike editing the presets
+        // list, which — like every other Settings list — still requires the page's own
+        // Save Settings button). This also flushes the preset itself to disk if it was
+        // just created and never explicitly saved.
+        self.save_settings();
+        self.ui_state.settings_save_message = Some((
+            format!("SUCCESS: Applied preset '{}'", name),
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// Clears `active_preset` once a fader no longer matches what that preset saved —
+    /// e.g. the user nudged a slider, or a hardware move came in. Cheap: presets are a
+    /// handful of entries, checked once per frame only while a preset is marked active.
+    fn refresh_active_preset(&mut self) {
+        let Some(active_name) = &self.ui_state.active_preset else {
+            return;
+        };
+        let Some((_, saved_values)) = self
+            .ui_state
+            .cfg_presets
+            .iter()
+            .find(|(name, _)| name == active_name)
+        else {
+            self.ui_state.active_preset = None;
+            return;
+        };
+
+        let current: HashMap<u8, u8> = self
+            .ui_state
+            .system_fader_labels
+            .iter()
+            .map(|(cc, _)| *cc)
+            .zip(self.ui_state.system_fader_values.iter().copied())
+            .chain(
+                self.ui_state
+                    .app_fader_labels
+                    .iter()
+                    .map(|(cc, _)| *cc)
+                    .zip(self.ui_state.app_fader_values.iter().copied()),
+            )
+            .collect();
+        let matches = saved_values
+            .iter()
+            .all(|(cc, value)| current.get(cc) == Some(value));
+
+        if !matches {
+            self.ui_state.active_preset = None;
+        }
+    }
+
     fn auto_assign_active_apps(&mut self) {
         let active_apps = match self.control.pipewire.lock() {
             Ok(pw) => pw.list_active_application_names(),
@@ -534,6 +596,8 @@ impl MidiVolumeApp {
             self.ui_state.enable_tray,
             self.ui_state.close_to_tray,
             self.ui_state.start_minimized,
+            &self.ui_state.cfg_presets,
+            self.ui_state.active_preset.clone(),
         );
 
         match config.save_to_file(&self.ui_state.config_path) {
@@ -761,6 +825,7 @@ impl eframe::App for MidiVolumeApp {
                 self.ui_state.app_muted_volume = shared.app_muted_volume.clone();
             }
         }
+        self.refresh_active_preset();
 
         // Pull MIDI/mute activity messages the control thread queued (it logs to
         // log::info! directly too, but this is what actually shows in the Console tab).
@@ -818,6 +883,9 @@ impl eframe::App for MidiVolumeApp {
                 if self.ui_state.auto_assign_apps_clicked {
                     self.auto_assign_active_apps();
                     self.ui_state.auto_assign_apps_clicked = false;
+                }
+                if let Some(idx) = self.ui_state.preset_to_apply.take() {
+                    self.apply_preset(idx);
                 }
                 if self.ui_state.save_button_clicked {
                     self.save_settings();

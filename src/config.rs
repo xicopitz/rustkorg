@@ -14,6 +14,23 @@ pub struct Config {
     pub audio: AudioConfig,
     pub ui: UiConfig,
     pub logging: LoggingConfig,
+    #[serde(default)]
+    pub presets: Vec<PresetConfig>,
+    /// Name of the preset that was active when settings were last saved, so it's still
+    /// shown as active after restarting — re-validated at runtime against actual fader
+    /// values the same way it is during a session, so a stale name here is harmless.
+    #[serde(default)]
+    pub active_preset: Option<String>,
+}
+
+/// A saved snapshot of fader levels the user can recall from Settings — volume levels
+/// only, mute state is intentionally not part of this so presets don't fight with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetConfig {
+    pub name: String,
+    /// "cc_N" -> fader value (0-127), same key format as `MidiControlsConfig`'s maps.
+    #[serde(default)]
+    pub values: HashMap<String, u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -252,6 +269,76 @@ mod tests {
                     && warning.contains("application mapping wins"))
         );
     }
+
+    #[test]
+    fn presets_round_trip_through_toml() {
+        let mut config = Config::default();
+        config.presets.push(PresetConfig {
+            name: "Gaming".to_string(),
+            values: HashMap::from([("cc_0".to_string(), 100u8), ("cc_16".to_string(), 80u8)]),
+        });
+
+        let toml_string = config.to_toml_string().expect("serialize");
+        let reloaded: Config = toml::from_str(&toml_string).expect("parse");
+
+        assert_eq!(reloaded.presets.len(), 1);
+        assert_eq!(reloaded.presets[0].name, "Gaming");
+        assert_eq!(reloaded.presets[0].values.get("cc_0"), Some(&100));
+        assert_eq!(reloaded.presets[0].values.get("cc_16"), Some(&80));
+    }
+
+    #[test]
+    fn preset_survives_save_and_load_from_disk() {
+        let path = std::env::temp_dir().join(format!(
+            "korg_preset_test_{}.toml",
+            std::process::id()
+        ));
+        let path_str = path.to_str().unwrap();
+
+        let config = Config::from_ui_state(
+            &[(0, "master_sink".to_string())],
+            &[],
+            &[],
+            true,
+            "master_sink",
+            "linear",
+            10,
+            10,
+            1000,
+            800,
+            "default",
+            false,
+            1000,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+            "neon",
+            "master_sink",
+            true,
+            "info",
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            &[("Gaming".to_string(), vec![(0, 127)])],
+            Some("Gaming".to_string()),
+        );
+
+        config.save_to_file(path_str).expect("save");
+        let reloaded = Config::load_with_fallback(path_str, path_str).expect("load");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(reloaded.presets.len(), 1);
+        assert_eq!(reloaded.presets[0].name, "Gaming");
+        assert_eq!(reloaded.presets[0].values.get("cc_0"), Some(&127));
+        assert_eq!(reloaded.active_preset.as_deref(), Some("Gaming"));
+    }
 }
 
 impl Default for Config {
@@ -305,6 +392,8 @@ impl Default for Config {
                 log_fader_events: Some(true),
                 log_device_info: Some(true),
             },
+            presets: Vec::new(),
+            active_preset: None,
         }
     }
 }
@@ -334,6 +423,14 @@ impl Config {
         // Header comment
         output.push_str("# nanoKontrol2 MIDI Volume Controller Configuration\n");
         output.push_str("# This file allows you to customize MIDI CC to audio target mappings\n\n");
+
+        // Must come before any [section] header below — TOML has no way to return to the
+        // top-level document once a table has been opened, so this is the only place a
+        // root-level key can go in this hand-written writer.
+        if let Some(ref name) = self.active_preset {
+            output.push_str("# Name of the preset that was active when settings were last saved\n");
+            output.push_str(&format!("active_preset = \"{}\"\n\n", name));
+        }
 
         // MIDI Controls - Sinks
         output.push_str("[midi_controls.sinks]\n");
@@ -530,6 +627,23 @@ impl Config {
             output.push_str(&format!("log_device_info = {}\n", device));
         }
 
+        // Volume presets — saved snapshots of fader levels, applied from Settings.
+        for preset in &self.presets {
+            output.push('\n');
+            output.push_str("[[presets]]\n");
+            output.push_str(&format!("name = \"{}\"\n", preset.name));
+            output.push_str("[presets.values]\n");
+            let mut value_entries: Vec<_> = preset.values.iter().collect();
+            value_entries.sort_by(|a, b| {
+                let a_num = a.0.strip_prefix("cc_").and_then(|s| s.parse::<u8>().ok()).unwrap_or(255);
+                let b_num = b.0.strip_prefix("cc_").and_then(|s| s.parse::<u8>().ok()).unwrap_or(255);
+                a_num.cmp(&b_num)
+            });
+            for (key, value) in value_entries {
+                output.push_str(&format!("{} = {}\n", key, value));
+            }
+        }
+
         Ok(output)
     }
 
@@ -565,6 +679,8 @@ impl Config {
         enable_tray: bool,
         close_to_tray: bool,
         start_minimized: bool,
+        presets: &[(String, Vec<(u8, u8)>)],
+        active_preset: Option<String>,
     ) -> Self {
         let mut sinks_map = HashMap::new();
         for (cc, name) in sinks {
@@ -620,6 +736,17 @@ impl Config {
                 log_fader_events: Some(log_fader_events),
                 log_device_info: Some(log_device_info),
             },
+            presets: presets
+                .iter()
+                .map(|(name, values)| PresetConfig {
+                    name: name.clone(),
+                    values: values
+                        .iter()
+                        .map(|(cc, value)| (format!("cc_{}", cc), *value))
+                        .collect(),
+                })
+                .collect(),
+            active_preset,
         }
     }
 }

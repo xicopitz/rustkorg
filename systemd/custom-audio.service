@@ -1,0 +1,16 @@
+[Unit]
+Description=Setup Custom PulseAudio/PipeWire Virtual Sinks
+BindsTo=pipewire.service pipewire-pulse.service
+After=pipewire.service pipewire-pulse.service sound.target
+
+[Service]
+Type=oneshot
+# Wait for ALSA kernel modules & DBus interfaces to be fully ready
+ExecStartPre=/bin/sleep 3
+ExecStart=%h/personal/rustkorg/sinks.sh
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

@@ -107,6 +107,72 @@ fn render_cc_name_list(
     }
 }
 
+/// Renders the saved-presets list: one row per preset with Apply/Delete, plus a "save
+/// current fader levels as a new preset" row. Mirrors `render_mute_button_list`'s shape.
+#[allow(clippy::too_many_arguments)]
+fn render_preset_list(
+    ui: &mut egui::Ui,
+    presets: &mut Vec<(String, Vec<(u8, u8)>)>,
+    new_name: &mut String,
+    current_snapshot: &[(u8, u8)],
+    preset_to_apply: &mut Option<usize>,
+    add_error: &mut Option<String>,
+    settings_dirty: &mut bool,
+    settings_changed: &mut bool,
+) {
+    let mut to_remove: Option<usize> = None;
+    for (idx, (name, _)) in presets.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).size(12.0).color(theme::TEXT_SECONDARY));
+            if ui.small_button("▶ Apply").clicked() {
+                *preset_to_apply = Some(idx);
+            }
+            if ui.small_button("🗑").clicked() {
+                to_remove = Some(idx);
+                *settings_dirty = true;
+                *settings_changed = true;
+            }
+        });
+    }
+    if let Some(idx) = to_remove {
+        presets.remove(idx);
+    }
+
+    ui.add_space(8.0);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Save current as:")
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.add(
+            egui::TextEdit::singleline(new_name)
+                .desired_width(150.0)
+                .hint_text("Preset name"),
+        );
+        if ui.button("💾 Save").clicked() {
+            let trimmed = new_name.trim();
+            *add_error = if trimmed.is_empty() {
+                Some("Enter a name".to_string())
+            } else if presets.iter().any(|(name, _)| name == trimmed) {
+                Some(format!("A preset named '{}' already exists", trimmed))
+            } else if current_snapshot.is_empty() {
+                Some("No mapped faders to save".to_string())
+            } else {
+                presets.push((trimmed.to_string(), current_snapshot.to_vec()));
+                new_name.clear();
+                *settings_dirty = true;
+                *settings_changed = true;
+                None
+            };
+        }
+    });
+    if let Some(msg) = add_error {
+        ui.label(RichText::new(msg.as_str()).size(11.0).color(theme::ACCENT_RED));
+    }
+}
+
 /// Renders the (button CC -> fader CC) mute button list, mirroring `render_cc_name_list`
 /// but for the `Vec<(u8, u8)>` shape mute buttons use (no editable name, two CC fields
 /// to add). `used` covers button CCs only — validating that `fader_cc` refers to a
@@ -350,6 +416,65 @@ pub fn render_settings_tab(ui_state: &mut UiState, ctx: &Context, _tray_function
                                         new_mute_fader_cc,
                                         &used,
                                         mute_add_error,
+                                        settings_dirty,
+                                        &mut settings_changed,
+                                    );
+                                });
+
+                            ui.add_space(8.0);
+
+                            // --- Volume Presets ---
+                            Frame::default()
+                                .fill(theme::BG_SECONDARY)
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                                .inner_margin(Margin {
+                                    left: 20,
+                                    right: 20,
+                                    top: 8,
+                                    bottom: 8,
+                                })
+                                .corner_radius(CornerRadius::same(4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("Volume Presets")
+                                            .size(14.0)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(8.0);
+
+                                    let UiState {
+                                        cfg_presets,
+                                        new_preset_name,
+                                        preset_to_apply,
+                                        preset_add_error,
+                                        settings_dirty,
+                                        system_fader_labels,
+                                        system_fader_values,
+                                        app_fader_labels,
+                                        app_fader_values,
+                                        ..
+                                    } = ui_state;
+
+                                    let current_snapshot: Vec<(u8, u8)> = system_fader_labels
+                                        .iter()
+                                        .map(|(cc, _)| *cc)
+                                        .zip(system_fader_values.iter().copied())
+                                        .chain(
+                                            app_fader_labels
+                                                .iter()
+                                                .map(|(cc, _)| *cc)
+                                                .zip(app_fader_values.iter().copied()),
+                                        )
+                                        .collect();
+
+                                    render_preset_list(
+                                        ui,
+                                        cfg_presets,
+                                        new_preset_name,
+                                        &current_snapshot,
+                                        preset_to_apply,
+                                        preset_add_error,
                                         settings_dirty,
                                         &mut settings_changed,
                                     );

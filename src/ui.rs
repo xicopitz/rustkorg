@@ -64,6 +64,10 @@ pub struct UiState {
     pub cfg_sinks: Vec<(u8, String)>, // (CC number, sink name)
     pub cfg_applications: Vec<(u8, String)>, // (CC number, app name)
     pub cfg_mute_buttons: Vec<(u8, u8)>, // (button CC, fader CC)
+    pub cfg_presets: Vec<(String, Vec<(u8, u8)>)>, // (preset name, [(CC, fader value)])
+    /// Name of the preset currently in effect, shown on the Control tab. Cleared
+    /// automatically once a fader no longer matches that preset's saved values.
+    pub active_preset: Option<String>,
 
     // Settings UI state
     pub settings_dirty: bool,
@@ -76,9 +80,12 @@ pub struct UiState {
     pub new_app_name: String,
     pub new_mute_button_cc: String,
     pub new_mute_fader_cc: String,
+    pub new_preset_name: String,
+    pub preset_to_apply: Option<usize>,
     pub sink_add_error: Option<String>,
     pub app_add_error: Option<String>,
     pub mute_add_error: Option<String>,
+    pub preset_add_error: Option<String>,
     pub window_width_str: String,
     pub window_height_str: String,
 
@@ -201,6 +208,8 @@ impl UiState {
             cfg_sinks: convert_hashmap_to_cc_vec(&config.midi_controls.sinks),
             cfg_applications: convert_hashmap_to_cc_vec(&config.midi_controls.applications),
             cfg_mute_buttons: convert_mute_buttons_hashmap(&config.midi_controls.mute_buttons),
+            cfg_presets: convert_presets(&config.presets),
+            active_preset: config.active_preset.clone(),
             settings_dirty: false,
             save_button_clicked: false,
             auto_assign_apps_clicked: false,
@@ -211,9 +220,12 @@ impl UiState {
             new_app_name: String::new(),
             new_mute_button_cc: String::new(),
             new_mute_fader_cc: String::new(),
+            new_preset_name: String::new(),
+            preset_to_apply: None,
             sink_add_error: None,
             app_add_error: None,
             mute_add_error: None,
+            preset_add_error: None,
             settings_category: 0,
             show_midi_ui_modal: false,
             midi_ui_texture: None,
@@ -428,4 +440,11 @@ fn convert_mute_buttons_hashmap(map: &std::collections::HashMap<String, u8>) -> 
         .collect();
     result.sort_by_key(|(cc, _)| *cc);
     result
+}
+
+fn convert_presets(presets: &[crate::config::PresetConfig]) -> Vec<(String, Vec<(u8, u8)>)> {
+    presets
+        .iter()
+        .map(|preset| (preset.name.clone(), convert_mute_buttons_hashmap(&preset.values)))
+        .collect()
 }
