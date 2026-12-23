@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpulse-dev libudev-dev libasound2-dev libdbus-1-dev pkg-config libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+          sudo apt-get install -y libpulse-dev libudev-dev libasound2-dev libdbus-1-dev pkg-config libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
 
       - name: Build
         run: cargo build --release
