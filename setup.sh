@@ -3,7 +3,7 @@ set -e
 cd "$(dirname "$(readlink -f "$0")")"
 
 PACKAGES="pkg-config libpulse-dev libudev-dev libasound2-dev libdbus-1-dev
-    libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev"
+    libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev"
 
 build() {
     if ! command -v apt-get >/dev/null; then

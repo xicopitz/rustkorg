@@ -33,7 +33,7 @@ On Debian or Ubuntu:
 
 ```bash
 sudo apt install pkg-config libpulse-dev libudev-dev libasound2-dev libdbus-1-dev \
-  libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+  libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
 git clone https://github.com/xicopitz/rustkorg.git
 cd rustkorg
 cargo run --release
