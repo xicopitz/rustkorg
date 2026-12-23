@@ -46,8 +46,9 @@ impl PipeWireController {
     fn spawn_subscribe_listener(availability_changed: Arc<AtomicBool>) {
         use std::io::{BufRead, BufReader};
         std::thread::spawn(move || loop {
-            let child = Command::new("pactl")
-                .args(["subscribe"])
+            // `setpriv` ends pactl together with this app; otherwise it outlives us.
+            let child = Command::new("setpriv")
+                .args(["--pdeathsig", "TERM", "pactl", "subscribe"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn();
@@ -168,10 +169,7 @@ impl PipeWireController {
 
         let mut results = Vec::new();
 
-        if let Ok(output) = Command::new("pactl")
-            .args(["list", "sink-inputs"])
-            .output()
-        {
+        if let Ok(output) = Command::new("pactl").args(["list", "sink-inputs"]).output() {
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout);
                 let lines: Vec<&str> = text.lines().collect();
@@ -419,14 +417,11 @@ impl PipeWireController {
         (!inputs.is_empty(), inputs.len())
     }
 
-    pub fn set_default_sink_name(&mut self, sink_name: &str) {
-        self.default_sink_name = sink_name.to_string();
-    }
-
-    /// Lists real sink names currently known to PipeWire/PulseAudio, so Settings can offer
-    /// a picker instead of relying on free-text entry that fails silently on a typo.
     pub fn list_sink_names(&self) -> Vec<String> {
-        let output = match Command::new("pactl").args(["list", "sinks", "short"]).output() {
+        let output = match Command::new("pactl")
+            .args(["list", "sinks", "short"])
+            .output()
+        {
             Ok(output) if output.status.success() => output,
             _ => return Vec::new(),
         };
@@ -480,7 +475,10 @@ impl PipeWireController {
     /// Sink index + name pairs, for the routing view (Graph tab) where sink-inputs need
     /// to be matched to a sink by index rather than just displaying names.
     pub fn list_sinks_indexed(&self) -> Vec<(u32, String)> {
-        let output = match Command::new("pactl").args(["list", "sinks", "short"]).output() {
+        let output = match Command::new("pactl")
+            .args(["list", "sinks", "short"])
+            .output()
+        {
             Ok(output) if output.status.success() => output,
             _ => return Vec::new(),
         };
@@ -499,10 +497,7 @@ impl PipeWireController {
     pub fn list_active_application_names(&self) -> Vec<String> {
         let mut apps: Vec<String> = Vec::new();
 
-        if let Ok(output) = Command::new("pactl")
-            .args(["list", "sink-inputs"])
-            .output()
-        {
+        if let Ok(output) = Command::new("pactl").args(["list", "sink-inputs"]).output() {
             if !output.status.success() {
                 return apps;
             }

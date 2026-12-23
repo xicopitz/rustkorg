@@ -1,1561 +1,1153 @@
-use super::theme;
-use crate::ui::{Tab, UiState};
-use egui::{
-    CentralPanel, Color32, Context, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke,
+use super::{theme, visualizer, Picker};
+use crate::app::{spectrum_sink, AppState};
+use crate::config::{parse_cc_key, Config};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::select::Select;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    div, img, px, AnyElement, App, Context, Div, Entity, FontWeight, Image, ImageFormat,
+    IntoElement, Render, SharedString, Subscription, Window,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Marks settings dirty/changed if `after` differs from the value captured before the
-/// widget was drawn. Returns whether it changed, so callers needing extra side effects
-/// (tab switching, cascading a checkbox, etc.) can still branch on it.
-fn track<T: PartialEq>(before: T, after: &T, dirty: &mut bool, changed: &mut bool) -> bool {
-    if before != *after {
-        *dirty = true;
-        *changed = true;
-        true
-    } else {
-        false
-    }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Section {
+    Mappings,
+    Presets,
+    Display,
+    Audio,
+    System,
 }
 
-/// Every CC currently claimed by a sink, application, or mute button mapping. A real
-/// nanoKontrol2 control (fader or button) only sends one CC, so these three lists must
-/// not share a CC — besides being physically wrong, two rows with the same CC in the
-/// same list silently collapse into one entry when saved (they're stored as a
-/// `HashMap<"cc_N", _>` keyed by this number).
-fn used_ccs(ui_state: &UiState) -> HashSet<u8> {
-    ui_state
-        .cfg_sinks
-        .iter()
-        .map(|(cc, _)| *cc)
-        .chain(ui_state.cfg_applications.iter().map(|(cc, _)| *cc))
-        .chain(ui_state.cfg_mute_buttons.iter().map(|(cc, _)| *cc))
-        .collect()
+impl Section {
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::Mappings, "Mappings"),
+        (Self::Presets, "Presets"),
+        (Self::Display, "Display"),
+        (Self::Audio, "Audio"),
+        (Self::System, "System"),
+    ];
 }
 
-/// Renders a (CC -> name) mapping list — used for both sink and application mappings,
-/// which were previously two copy-pasted ~70-line blocks differing only in labels/hints.
-#[allow(clippy::too_many_arguments)]
-fn render_cc_name_list(
-    ui: &mut egui::Ui,
-    entries: &mut Vec<(u8, String)>,
-    new_cc: &mut String,
-    new_name: &mut String,
-    name_hint: &str,
-    used: &HashSet<u8>,
-    add_error: &mut Option<String>,
-    settings_dirty: &mut bool,
-    settings_changed: &mut bool,
-) {
-    let mut to_remove: Option<usize> = None;
-    for (idx, (cc, name)) in entries.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("CC {}:", cc))
-                    .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            let old_name = name.clone();
-            ui.add(egui::TextEdit::singleline(name).desired_width(200.0));
-            track(old_name, name, settings_dirty, settings_changed);
-            if ui.small_button("🗑").clicked() {
-                to_remove = Some(idx);
-                *settings_dirty = true;
-                *settings_changed = true;
-            }
-        });
-    }
-    if let Some(idx) = to_remove {
-        entries.remove(idx);
-    }
+/// Which of the config's two CC → name tables a mapping card edits.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Sink,
+    App,
+}
 
-    ui.add_space(8.0);
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Add:").size(12.0).color(theme::TEXT_MUTED));
-        ui.add(
-            egui::TextEdit::singleline(new_cc)
-                .desired_width(40.0)
-                .hint_text("CC"),
-        );
-        ui.add(
-            egui::TextEdit::singleline(new_name)
-                .desired_width(150.0)
-                .hint_text(name_hint),
-        );
-        if ui.button("➕ Add").clicked() {
-            *add_error = match new_cc.trim().parse::<u8>() {
-                Ok(_) if new_name.trim().is_empty() => Some("Enter a name".to_string()),
-                Ok(cc) if used.contains(&cc) => {
-                    Some(format!("CC {} is already assigned", cc))
-                }
-                Ok(cc) => {
-                    entries.push((cc, new_name.clone()));
-                    entries.sort_by_key(|(cc, _)| *cc);
-                    new_cc.clear();
-                    new_name.clear();
-                    *settings_dirty = true;
-                    *settings_changed = true;
-                    None
-                }
-                Err(_) => Some("CC must be a number 0-127".to_string()),
-            };
+impl Target {
+    fn table(self, config: &mut Config) -> &mut HashMap<String, String> {
+        match self {
+            Self::Sink => &mut config.midi_controls.sinks,
+            Self::App => &mut config.midi_controls.applications,
         }
-    });
-    if let Some(msg) = add_error {
-        ui.label(RichText::new(msg.as_str()).size(11.0).color(theme::ACCENT_RED));
     }
-}
-
-/// Renders the saved-presets list: one row per preset with Apply/Delete, plus a "save
-/// current fader levels as a new preset" row. Mirrors `render_mute_button_list`'s shape.
-#[allow(clippy::too_many_arguments)]
-fn render_preset_list(
-    ui: &mut egui::Ui,
-    presets: &mut Vec<(String, Vec<(u8, u8)>)>,
-    new_name: &mut String,
-    current_snapshot: &[(u8, u8)],
-    preset_to_apply: &mut Option<usize>,
-    add_error: &mut Option<String>,
-    settings_dirty: &mut bool,
-    settings_changed: &mut bool,
-) {
-    let mut to_remove: Option<usize> = None;
-    for (idx, (name, _)) in presets.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(name).size(12.0).color(theme::TEXT_SECONDARY));
-            if ui.small_button("▶ Apply").clicked() {
-                *preset_to_apply = Some(idx);
-            }
-            if ui.small_button("🗑").clicked() {
-                to_remove = Some(idx);
-                *settings_dirty = true;
-                *settings_changed = true;
-            }
-        });
-    }
-    if let Some(idx) = to_remove {
-        presets.remove(idx);
-    }
-
-    ui.add_space(8.0);
-
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Save current as:")
-                .size(12.0)
-                .color(theme::TEXT_MUTED),
-        );
-        ui.add(
-            egui::TextEdit::singleline(new_name)
-                .desired_width(150.0)
-                .hint_text("Preset name"),
-        );
-        if ui.button("💾 Save").clicked() {
-            let trimmed = new_name.trim();
-            *add_error = if trimmed.is_empty() {
-                Some("Enter a name".to_string())
-            } else if presets.iter().any(|(name, _)| name == trimmed) {
-                Some(format!("A preset named '{}' already exists", trimmed))
-            } else if current_snapshot.is_empty() {
-                Some("No mapped faders to save".to_string())
-            } else {
-                presets.push((trimmed.to_string(), current_snapshot.to_vec()));
-                new_name.clear();
-                *settings_dirty = true;
-                *settings_changed = true;
-                None
-            };
+    fn key(self) -> &'static str {
+        match self {
+            Self::Sink => "sink",
+            Self::App => "app",
         }
-    });
-    if let Some(msg) = add_error {
-        ui.label(RichText::new(msg.as_str()).size(11.0).color(theme::ACCENT_RED));
     }
 }
 
-/// Renders the (button CC -> fader CC) mute button list, mirroring `render_cc_name_list`
-/// but for the `Vec<(u8, u8)>` shape mute buttons use (no editable name, two CC fields
-/// to add). `used` covers button CCs only — validating that `fader_cc` refers to a
-/// mapping that actually exists happens at save/reload via `Config::collect_validation_warnings`.
-#[allow(clippy::too_many_arguments)]
-fn render_mute_button_list(
-    ui: &mut egui::Ui,
-    entries: &mut Vec<(u8, u8)>,
-    new_button_cc: &mut String,
-    new_fader_cc: &mut String,
-    used: &HashSet<u8>,
-    add_error: &mut Option<String>,
-    settings_dirty: &mut bool,
-    settings_changed: &mut bool,
-) {
-    let mut to_remove: Option<usize> = None;
-    for (idx, (button_cc, fader_cc)) in entries.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("CC {} -> CC {}", button_cc, fader_cc))
-                    .size(12.0)
-                    .color(theme::TEXT_SECONDARY),
-            );
-            if ui.small_button("🗑").clicked() {
-                to_remove = Some(idx);
-                *settings_dirty = true;
-                *settings_changed = true;
-            }
-        });
-    }
-    if let Some(idx) = to_remove {
-        entries.remove(idx);
-    }
+pub struct SettingsView {
+    state: Entity<AppState>,
+    pub section: Section,
+    /// Text fields by key, created when first shown.
+    inputs: HashMap<String, (Entity<InputState>, Subscription)>,
+    pickers: HashMap<&'static str, Picker>,
+    /// Problems with an "add" row, by the row's key.
+    errors: HashMap<&'static str, String>,
+    _observe: Subscription,
+}
 
-    ui.add_space(8.0);
+fn parse_cc(text: &str) -> Result<u8, String> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|cc| *cc <= 127)
+        .ok_or_else(|| "CC must be a number from 0 to 127".to_string())
+}
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Add:").size(12.0).color(theme::TEXT_MUTED));
-        ui.add(
-            egui::TextEdit::singleline(new_button_cc)
-                .desired_width(50.0)
-                .hint_text("Btn CC"),
-        );
-        ui.label(RichText::new("->").color(theme::TEXT_MUTED));
-        ui.add(
-            egui::TextEdit::singleline(new_fader_cc)
-                .desired_width(50.0)
-                .hint_text("Fader CC"),
-        );
-        if ui.button("➕ Add").clicked() {
-            *add_error = match (
-                new_button_cc.trim().parse::<u8>(),
-                new_fader_cc.trim().parse::<u8>(),
-            ) {
-                (Ok(btn_cc), _) if used.contains(&btn_cc) => {
-                    Some(format!("CC {} is already assigned", btn_cc))
-                }
-                (Ok(btn_cc), Ok(fader_cc)) => {
-                    entries.push((btn_cc, fader_cc));
-                    entries.sort_by_key(|(cc, _)| *cc);
-                    new_button_cc.clear();
-                    new_fader_cc.clear();
-                    *settings_dirty = true;
-                    *settings_changed = true;
-                    None
-                }
-                _ => Some("Both CCs must be numbers 0-127".to_string()),
-            };
+fn card(title: &str, hint: &str, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_3()
+        .p_4()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.group_box)
+        .child(
+            div()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.to_string()),
+                )
+                .when(!hint.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.muted_foreground)
+                            .child(hint.to_string()),
+                    )
+                }),
+        )
+}
+
+/// A labelled setting with its control on the right.
+fn row(label: &str, hint: &str, control: impl IntoElement, cx: &App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .min_h(px(32.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(label.to_string())
+                .when(!hint.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint.to_string()),
+                    )
+                }),
+        )
+        .child(control)
+}
+
+fn cc_label(cc: u8, cx: &App) -> Div {
+    div()
+        .w(px(56.))
+        .flex_none()
+        .text_color(cx.theme().muted_foreground)
+        .child(format!("CC {cc}"))
+}
+
+fn icon_button(id: impl Into<SharedString>, icon: IconName, label: String) -> Button {
+    Button::new(id.into())
+        .ghost()
+        .small()
+        .icon(icon)
+        .tooltip(label.clone())
+        .accessibility_label(label)
+}
+
+impl SettingsView {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        Self {
+            _observe: cx.observe(&state, |_, _, cx| cx.notify()),
+            state,
+            section: Section::Mappings,
+            inputs: HashMap::new(),
+            pickers: HashMap::new(),
+            errors: HashMap::new(),
         }
-    });
-    if let Some(msg) = add_error {
-        ui.label(RichText::new(msg.as_str()).size(11.0).color(theme::ACCENT_RED));
     }
-}
 
-pub fn render_settings_tab(ui_state: &mut UiState, ctx: &Context, _tray_functional: bool) -> bool {
-    let mut settings_changed = false;
-
-    CentralPanel::default()
-        .frame(Frame::default().fill(theme::BG_PRIMARY))
-        .show(ctx, |ui| {
-            ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
-                    Frame::default()
-                        .inner_margin(Margin {
-                            left: 20,
-                            right: 20,
-                            top: 8,
-                            bottom: 8,
-                        })
-                        .fill(theme::BG_PRIMARY)
-                        .show(ui, |ui| {
-                            // ===== MIDI CONTROLS SECTION =====
-                            ui.add_space(8.0);
-                            render_section_header(ui, "MIDI Controls", theme::ACCENT_BLUE);
-                            ui.add_space(8.0);
-
-                            let used = used_ccs(ui_state);
-
-                            // --- Sink Mappings ---
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("Audio Sinks (CC -> Sink Name)")
-                                            .size(14.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    let UiState {
-                                        cfg_sinks,
-                                        new_sink_cc,
-                                        new_sink_name,
-                                        sink_add_error,
-                                        settings_dirty,
-                                        ..
-                                    } = ui_state;
-                                    render_cc_name_list(
-                                        ui,
-                                        cfg_sinks,
-                                        new_sink_cc,
-                                        new_sink_name,
-                                        "Sink name",
-                                        &used,
-                                        sink_add_error,
-                                        settings_dirty,
-                                        &mut settings_changed,
-                                    );
-                                });
-
-                            ui.add_space(8.0);
-
-                            // --- Application Mappings ---
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("Applications (CC -> App Name)")
-                                            .size(14.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    let UiState {
-                                        cfg_applications,
-                                        new_app_cc,
-                                        new_app_name,
-                                        app_add_error,
-                                        settings_dirty,
-                                        ..
-                                    } = ui_state;
-                                    render_cc_name_list(
-                                        ui,
-                                        cfg_applications,
-                                        new_app_cc,
-                                        new_app_name,
-                                        "App name",
-                                        &used,
-                                        app_add_error,
-                                        settings_dirty,
-                                        &mut settings_changed,
-                                    );
-
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .button(
-                                                RichText::new("Auto-Assign Active Apps")
-                                                    .size(12.0)
-                                                    .color(theme::TEXT_PRIMARY),
-                                            )
-                                            .clicked()
-                                        {
-                                            ui_state.auto_assign_apps_clicked = true;
-                                        }
-
-                                        ui.label(
-                                            RichText::new(
-                                                "Scans current PipeWire app streams and maps them to free CCs",
-                                            )
-                                            .size(11.0)
-                                            .color(theme::TEXT_MUTED),
-                                        );
-                                    });
-                                });
-
-                            ui.add_space(8.0);
-
-                            // --- Mute Button Mappings ---
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("Mute Buttons (Button CC -> Fader CC)")
-                                            .size(14.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    let UiState {
-                                        cfg_mute_buttons,
-                                        new_mute_button_cc,
-                                        new_mute_fader_cc,
-                                        mute_add_error,
-                                        settings_dirty,
-                                        ..
-                                    } = ui_state;
-                                    render_mute_button_list(
-                                        ui,
-                                        cfg_mute_buttons,
-                                        new_mute_button_cc,
-                                        new_mute_fader_cc,
-                                        &used,
-                                        mute_add_error,
-                                        settings_dirty,
-                                        &mut settings_changed,
-                                    );
-                                });
-
-                            ui.add_space(8.0);
-
-                            // --- Volume Presets ---
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("Volume Presets")
-                                            .size(14.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    let UiState {
-                                        cfg_presets,
-                                        new_preset_name,
-                                        preset_to_apply,
-                                        preset_add_error,
-                                        settings_dirty,
-                                        system_fader_labels,
-                                        system_fader_values,
-                                        app_fader_labels,
-                                        app_fader_values,
-                                        ..
-                                    } = ui_state;
-
-                                    let current_snapshot: Vec<(u8, u8)> = system_fader_labels
-                                        .iter()
-                                        .map(|(cc, _)| *cc)
-                                        .zip(system_fader_values.iter().copied())
-                                        .chain(
-                                            app_fader_labels
-                                                .iter()
-                                                .map(|(cc, _)| *cc)
-                                                .zip(app_fader_values.iter().copied()),
-                                        )
-                                        .collect();
-
-                                    render_preset_list(
-                                        ui,
-                                        cfg_presets,
-                                        new_preset_name,
-                                        &current_snapshot,
-                                        preset_to_apply,
-                                        preset_add_error,
-                                        settings_dirty,
-                                        &mut settings_changed,
-                                    );
-                                });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // Show MIDI UI button
-                            if ui
-                                .button(
-                                    RichText::new("Show MIDI UI Layout")
-                                        .size(13.0)
-                                        .color(theme::TEXT_PRIMARY),
-                                )
-                                .clicked()
-                            {
-                                ui_state.show_midi_ui_modal = true;
-                            }
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // ===== FADER VISIBILITY & ORDER =====
-                            ui.add_space(8.0);
-                            render_section_header(ui, "Fader Display", theme::ACCENT_GREEN);
-                            ui.add_space(8.0);
-
-                            // Audio Sinks Subsection
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("🔊 Audio Sinks")
-                                            .size(13.0)
-                                            .color(theme::ACCENT_BLUE)
-                                            .strong(),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    let sink_order = ui_state.sink_display_order.clone();
-                                    for &i in &sink_order {
-                                        // Skip if index is out of bounds (can happen if sink list changed)
-                                        if i >= ui_state.system_fader_labels.len() {
-                                            continue;
-                                        }
-
-                                        let mut visible = ui_state
-                                            .sink_visibility
-                                            .get(i)
-                                            .copied()
-                                            .unwrap_or(true);
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .checkbox(
-                                                    &mut visible,
-                                                    &ui_state.system_fader_labels[i].1,
-                                                )
-                                                .changed()
-                                            {
-                                                if i < ui_state.sink_visibility.len() {
-                                                    ui_state.sink_visibility[i] = visible;
-                                                }
-                                                ui_state.settings_dirty = true;
-                                                settings_changed = true;
-                                            }
-
-                                            ui.add_space(8.0);
-
-                                            // Find position in display order
-                                            let pos = ui_state
-                                                .sink_display_order
-                                                .iter()
-                                                .position(|&idx| idx == i)
-                                                .unwrap_or(i);
-
-                                            // Up button
-                                            let can_move_up = pos > 0;
-                                            if ui
-                                                .add_enabled(can_move_up, egui::Button::new("🔼"))
-                                                .clicked()
-                                            {
-                                                ui_state.sink_display_order.swap(pos, pos - 1);
-                                                ui_state.settings_dirty = true;
-                                                settings_changed = true;
-                                            }
-
-                                            // Down button
-                                            let can_move_down =
-                                                pos < ui_state.sink_display_order.len() - 1;
-                                            if ui
-                                                .add_enabled(can_move_down, egui::Button::new("🔽"))
-                                                .clicked()
-                                            {
-                                                ui_state.sink_display_order.swap(pos, pos + 1);
-                                                ui_state.settings_dirty = true;
-                                                settings_changed = true;
-                                            }
-                                        });
-                                    }
-                                });
-
-                            ui.add_space(12.0);
-
-                            // Applications Subsection
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new("🎵 Applications")
-                                            .size(13.0)
-                                            .color(theme::ACCENT_ORANGE)
-                                            .strong(),
-                                    );
-                                    ui.add_space(8.0);
-
-                                    let app_order = ui_state.app_display_order.clone();
-                                    for &i in &app_order {
-                                        // Skip if index is out of bounds (can happen if app list changed)
-                                        if i >= ui_state.app_fader_labels.len() {
-                                            continue;
-                                        }
-
-                                        let mut visible =
-                                            ui_state.app_visibility.get(i).copied().unwrap_or(true);
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .checkbox(
-                                                    &mut visible,
-                                                    &ui_state.app_fader_labels[i].1,
-                                                )
-                                                .changed()
-                                            {
-                                                if i < ui_state.app_visibility.len() {
-                                                    ui_state.app_visibility[i] = visible;
-                                                }
-                                                ui_state.settings_dirty = true;
-                                                settings_changed = true;
-                                            }
-
-                                            ui.add_space(8.0);
-
-                                            // Find position in display order
-                                            let pos = ui_state
-                                                .app_display_order
-                                                .iter()
-                                                .position(|&idx| idx == i)
-                                                .unwrap_or(i);
-
-                                            // Up button
-                                            let can_move_up = pos > 0;
-                                            if ui
-                                                .add_enabled(can_move_up, egui::Button::new("🔼"))
-                                                .clicked()
-                                            {
-                                                ui_state.app_display_order.swap(pos, pos - 1);
-                                                ui_state.settings_dirty = true;
-                                                settings_changed = true;
-                                            }
-
-                                            // Down button
-                                            let can_move_down =
-                                                pos < ui_state.app_display_order.len() - 1;
-                                            if ui
-                                                .add_enabled(can_move_down, egui::Button::new("🔽"))
-                                                .clicked()
-                                            {
-                                                ui_state.app_display_order.swap(pos, pos + 1);
-                                                ui_state.settings_dirty = true;
-                                                settings_changed = true;
-                                            }
-                                        });
-                                    }
-                                });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // ===== AUDIO SECTION =====
-                            ui.add_space(8.0);
-                            render_section_header(ui, "Audio Settings", theme::ACCENT_ORANGE);
-                            ui.add_space(8.0);
-
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    // Use PipeWire
-                                    let old_use_pipewire = ui_state.cfg_use_pipewire;
-                                    ui.checkbox(
-                                        &mut ui_state.cfg_use_pipewire,
-                                        RichText::new("Use PipeWire")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_use_pipewire,
-                                        &ui_state.cfg_use_pipewire,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-
-                                    ui.add_space(8.0);
-
-                                    // Default Sink
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Default Sink:")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        let sink_before = ui_state.cfg_default_sink.clone();
-                                        ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut ui_state.cfg_default_sink,
-                                            )
-                                            .desired_width(250.0),
-                                        );
-                                        // Live-queried sinks avoid a typo silently failing later.
-                                        if !ui_state.available_sinks.is_empty() {
-                                            egui::ComboBox::from_id_salt("default_sink_picker")
-                                                .selected_text("pick…")
-                                                .show_ui(ui, |ui| {
-                                                    for sink_name in
-                                                        ui_state.available_sinks.clone()
-                                                    {
-                                                        ui.selectable_value(
-                                                            &mut ui_state.cfg_default_sink,
-                                                            sink_name.clone(),
-                                                            sink_name,
-                                                        );
-                                                    }
-                                                });
-                                        }
-                                        track(
-                                            sink_before,
-                                            &ui_state.cfg_default_sink,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                    });
-
-                                    ui.add_space(8.0);
-
-                                    // Volume response mode
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Volume Response:")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        let curve_before = ui_state.cfg_volume_curve.clone();
-                                        egui::ComboBox::from_id_salt("volume_curve")
-                                            .selected_text(&ui_state.cfg_volume_curve)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_volume_curve,
-                                                    "linear".to_string(),
-                                                    "linear",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_volume_curve,
-                                                    "logarithmic".to_string(),
-                                                    "logarithmic",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_volume_curve,
-                                                    "soft-takeover".to_string(),
-                                                    "soft-takeover",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_volume_curve,
-                                                    "inertia".to_string(),
-                                                    "inertia",
-                                                );
-                                            });
-                                        track(
-                                            curve_before,
-                                            &ui_state.cfg_volume_curve,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                    });
-
-                                    ui.add_space(8.0);
-
-                                    // Debounce MS
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Debounce (ms):")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        let old_debounce = ui_state.cfg_debounce_ms;
-                                        ui.add(
-                                            egui::DragValue::new(&mut ui_state.cfg_debounce_ms)
-                                                .range(0..=1000),
-                                        );
-                                        track(
-                                            old_debounce,
-                                            &ui_state.cfg_debounce_ms,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                    });
-
-                                    ui.add_space(8.0);
-
-                                    // App search interval
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("App Search Interval (s):")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        let old_search = ui_state.cfg_applications_sink_search;
-                                        let mut search_val =
-                                            ui_state.cfg_applications_sink_search as i64;
-                                        ui.add(
-                                            egui::DragValue::new(&mut search_val).range(1..=120),
-                                        );
-                                        ui_state.cfg_applications_sink_search = search_val as u64;
-                                        track(
-                                            old_search,
-                                            &ui_state.cfg_applications_sink_search,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                    });
-                                });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // ===== UI SECTION =====
-                            ui.add_space(8.0);
-                            render_section_header(ui, "UI Settings", theme::ACCENT_GREEN);
-                            ui.add_space(8.0);
-
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Window Width:")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        if ui
-                                            .text_edit_singleline(&mut ui_state.window_width_str)
-                                            .changed()
-                                        {
-                                            // Only mark dirty on a value that actually parses,
-                                            // so mid-edit garbage doesn't flag "unsaved changes".
-                                            if let Ok(val) =
-                                                ui_state.window_width_str.parse::<u32>()
-                                            {
-                                                let old = ui_state.cfg_window_width;
-                                                ui_state.cfg_window_width = val.clamp(400, 3000);
-                                                track(
-                                                    old,
-                                                    &ui_state.cfg_window_width,
-                                                    &mut ui_state.settings_dirty,
-                                                    &mut settings_changed,
-                                                );
-                                            }
-                                        }
-
-                                        ui.add_space(16.0);
-
-                                        ui.label(
-                                            RichText::new("Height:")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        if ui
-                                            .text_edit_singleline(&mut ui_state.window_height_str)
-                                            .changed()
-                                        {
-                                            if let Ok(val) =
-                                                ui_state.window_height_str.parse::<u32>()
-                                            {
-                                                let old = ui_state.cfg_window_height;
-                                                ui_state.cfg_window_height = val.clamp(300, 2000);
-                                                track(
-                                                    old,
-                                                    &ui_state.cfg_window_height,
-                                                    &mut ui_state.settings_dirty,
-                                                    &mut settings_changed,
-                                                );
-                                            }
-                                        }
-                                    });
-
-                                    ui.add_space(8.0);
-
-                                    // Theme
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Theme:")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        let theme_before = ui_state.cfg_theme.clone();
-                                        egui::ComboBox::from_id_salt("theme")
-                                            .selected_text(&ui_state.cfg_theme)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_theme,
-                                                    "default".to_string(),
-                                                    "default",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_theme,
-                                                    "midnight".to_string(),
-                                                    "midnight",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_theme,
-                                                    "sunset".to_string(),
-                                                    "sunset",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_theme,
-                                                    "ocean".to_string(),
-                                                    "ocean",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_theme,
-                                                    "light".to_string(),
-                                                    "light",
-                                                );
-                                            });
-                                        track(
-                                            theme_before,
-                                            &ui_state.cfg_theme,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                    });
-
-                                    ui.add_space(8.0);
-
-                                    // Show console tab
-                                    let old_show_console = ui_state.cfg_show_console;
-                                    ui.checkbox(
-                                        &mut ui_state.cfg_show_console,
-                                        RichText::new("Show Console Tab")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    if track(
-                                        old_show_console,
-                                        &ui_state.cfg_show_console,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    ) {
-                                        // Apply tab visibility change immediately in the same frame.
-                                        if !ui_state.cfg_show_console
-                                            && ui_state.selected_tab == Tab::Console
-                                        {
-                                            ui_state.selected_tab = Tab::Control;
-                                        }
-                                    }
-
-                                    ui.add_space(8.0);
-
-                                    // Show spectrum
-                                    let old_show_spectrum = ui_state.cfg_show_spectrum;
-                                    ui.checkbox(
-                                        &mut ui_state.cfg_show_spectrum,
-                                        RichText::new("Show Spectrum Analyzer")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_show_spectrum,
-                                        &ui_state.cfg_show_spectrum,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-
-                                    ui.add_space(8.0);
-
-                                    // Show CC assignments strip
-                                    let old_show_cc_assignments = ui_state.show_cc_assignments;
-                                    ui.checkbox(
-                                        &mut ui_state.show_cc_assignments,
-                                        RichText::new("Show CC Assignments")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_show_cc_assignments,
-                                        &ui_state.show_cc_assignments,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-
-                                    ui.add_space(8.0);
-
-                                    // Show device health panel
-                                    let old_show_device_health = ui_state.show_device_health;
-                                    ui.checkbox(
-                                        &mut ui_state.show_device_health,
-                                        RichText::new("Show Device Health")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_show_device_health,
-                                        &ui_state.show_device_health,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-
-                                    ui.add_space(8.0);
-
-                                    // Show graph tab
-                                    let old_show_graph = ui_state.cfg_show_graph;
-                                    ui.checkbox(
-                                        &mut ui_state.cfg_show_graph,
-                                        RichText::new("Show Graph Tab")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_show_graph,
-                                        &ui_state.cfg_show_graph,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-
-                                    // ---- System Tray ----
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new("[SYSTEM TRAY]")
-                                            .size(15.0)
-                                            .color(theme::ACCENT_ORANGE)
-                                            .strong(),
-                                    );
-                                    ui.add_space(4.0);
-                                    let old_tray = ui_state.enable_tray;
-                                    ui.checkbox(
-                                        &mut ui_state.enable_tray,
-                                        RichText::new("Enable system tray icon")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_tray,
-                                        &ui_state.enable_tray,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-                                    if ui_state.enable_tray {
-                                        let old_close = ui_state.close_to_tray;
-                                        ui.checkbox(
-                                            &mut ui_state.close_to_tray,
-                                            RichText::new("Minimize to tray on close")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        track(
-                                            old_close,
-                                            &ui_state.close_to_tray,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                        let old_start = ui_state.start_minimized;
-                                        ui.checkbox(
-                                            &mut ui_state.start_minimized,
-                                            RichText::new("Start minimized to tray")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        track(
-                                            old_start,
-                                            &ui_state.start_minimized,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                                "Note: Tray toggle takes effect after Save + Restart",
-                                            )
-                                            .size(11.0)
-                                            .color(theme::TEXT_MUTED),
-                                        );
-                                    }
-
-                                    if ui_state.cfg_show_spectrum {
-                                        ui.indent("spectrum_options", |ui| {
-                                            ui.add_space(8.0);
-
-                                            // Stereo mode
-                                            let old_stereo = ui_state.cfg_spectrum_stereo_mode;
-                                            ui.checkbox(
-                                                &mut ui_state.cfg_spectrum_stereo_mode,
-                                                RichText::new("Stereo Mode (L/R split)")
-                                                    .size(11.0)
-                                                    .color(theme::TEXT_SECONDARY),
-                                            );
-                                            track(
-                                                old_stereo,
-                                                &ui_state.cfg_spectrum_stereo_mode,
-                                                &mut ui_state.settings_dirty,
-                                                &mut settings_changed,
-                                            );
-
-                                            // Show waterfall
-                                            let old_waterfall =
-                                                ui_state.cfg_spectrum_show_waterfall;
-                                            ui.checkbox(
-                                                &mut ui_state.cfg_spectrum_show_waterfall,
-                                                RichText::new("Show Waterfall History")
-                                                    .size(11.0)
-                                                    .color(theme::TEXT_SECONDARY),
-                                            );
-                                            track(
-                                                old_waterfall,
-                                                &ui_state.cfg_spectrum_show_waterfall,
-                                                &mut ui_state.settings_dirty,
-                                                &mut settings_changed,
-                                            );
-
-                                            // Show frequency labels
-                                            let old_labels = ui_state.cfg_spectrum_show_labels;
-                                            ui.checkbox(
-                                                &mut ui_state.cfg_spectrum_show_labels,
-                                                RichText::new("Show Frequency Labels")
-                                                    .size(11.0)
-                                                    .color(theme::TEXT_SECONDARY),
-                                            );
-                                            track(
-                                                old_labels,
-                                                &ui_state.cfg_spectrum_show_labels,
-                                                &mut ui_state.settings_dirty,
-                                                &mut settings_changed,
-                                            );
-
-                                            // Spectrum color palette
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("Spectrum Colors:")
-                                                        .size(11.0)
-                                                        .color(theme::TEXT_SECONDARY),
-                                                );
-
-                                                let palette_before =
-                                                    ui_state.cfg_spectrum_color_palette.clone();
-                                                egui::ComboBox::from_id_salt(
-                                                    "spectrum_color_palette",
-                                                )
-                                                .selected_text(&ui_state.cfg_spectrum_color_palette)
-                                                .show_ui(ui, |ui| {
-                                                    ui.selectable_value(
-                                                        &mut ui_state.cfg_spectrum_color_palette,
-                                                        "classic".to_string(),
-                                                        "classic",
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut ui_state.cfg_spectrum_color_palette,
-                                                        "neon".to_string(),
-                                                        "neon",
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut ui_state.cfg_spectrum_color_palette,
-                                                        "ocean".to_string(),
-                                                        "ocean",
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut ui_state.cfg_spectrum_color_palette,
-                                                        "fire".to_string(),
-                                                        "fire",
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut ui_state.cfg_spectrum_color_palette,
-                                                        "sunset".to_string(),
-                                                        "sunset",
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut ui_state.cfg_spectrum_color_palette,
-                                                        "forest".to_string(),
-                                                        "forest",
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut ui_state.cfg_spectrum_color_palette,
-                                                        "mono".to_string(),
-                                                        "mono",
-                                                    );
-                                                });
-
-                                                track(
-                                                    palette_before,
-                                                    &ui_state.cfg_spectrum_color_palette,
-                                                    &mut ui_state.settings_dirty,
-                                                    &mut settings_changed,
-                                                );
-                                            });
-
-                                            ui.add_space(8.0);
-
-                                            // Select sink to monitor
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new("Monitor Sink:")
-                                                        .size(11.0)
-                                                        .color(theme::TEXT_SECONDARY),
-                                                );
-                                                let sink_before =
-                                                    ui_state.cfg_spectrum_sink_name.clone();
-
-                                                // Create a list of available sinks
-                                                let sink_names: Vec<String> = ui_state
-                                                    .system_fader_labels
-                                                    .iter()
-                                                    .map(|(_, name)| name.clone())
-                                                    .collect();
-
-                                                egui::ComboBox::from_id_salt("spectrum_sink")
-                                                    .selected_text(&ui_state.cfg_spectrum_sink_name)
-                                                    .show_ui(ui, |ui| {
-                                                        for sink_name in sink_names {
-                                                            ui.selectable_value(
-                                                                &mut ui_state
-                                                                    .cfg_spectrum_sink_name,
-                                                                sink_name.clone(),
-                                                                sink_name,
-                                                            );
-                                                        }
-                                                    });
-
-                                                track(
-                                                    sink_before,
-                                                    &ui_state.cfg_spectrum_sink_name,
-                                                    &mut ui_state.settings_dirty,
-                                                    &mut settings_changed,
-                                                );
-                                            });
-                                        });
-                                    }
-
-                                    ui.add_space(8.0);
-
-                                    // Max console lines
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Max Console Lines:")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        let old_lines = ui_state.cfg_max_console_lines;
-                                        let mut lines_val = ui_state.cfg_max_console_lines as i32;
-                                        ui.add(
-                                            egui::DragValue::new(&mut lines_val).range(10..=10000),
-                                        );
-                                        ui_state.cfg_max_console_lines = lines_val as usize;
-                                        track(
-                                            old_lines,
-                                            &ui_state.cfg_max_console_lines,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                    });
-                                });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // ===== LOGGING SECTION =====
-                            ui.add_space(8.0);
-                            render_section_header(ui, "Logging Settings", theme::ACCENT_BLUE);
-                            ui.add_space(8.0);
-
-                            Frame::default()
-                                .fill(theme::BG_SECONDARY)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .inner_margin(Margin {
-                                    left: 20,
-                                    right: 20,
-                                    top: 8,
-                                    bottom: 8,
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    let old_logging = ui_state.cfg_logging_enabled;
-                                    ui.checkbox(
-                                        &mut ui_state.cfg_logging_enabled,
-                                        RichText::new("Enable Logging")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    if track(
-                                        old_logging,
-                                        &ui_state.cfg_logging_enabled,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    ) && !ui_state.cfg_logging_enabled
-                                    {
-                                        // Keep console visibility consistent when logging is disabled.
-                                        ui_state.cfg_show_console = false;
-                                    }
-
-                                    ui.add_space(8.0);
-
-                                    // Log level
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Log Level:")
-                                                .size(12.0)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        let level_before = ui_state.cfg_log_level.clone();
-                                        egui::ComboBox::from_id_salt("log_level")
-                                            .selected_text(&ui_state.cfg_log_level)
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_log_level,
-                                                    "off".to_string(),
-                                                    "off",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_log_level,
-                                                    "error".to_string(),
-                                                    "error",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_log_level,
-                                                    "warn".to_string(),
-                                                    "warn",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_log_level,
-                                                    "info".to_string(),
-                                                    "info",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_log_level,
-                                                    "debug".to_string(),
-                                                    "debug",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut ui_state.cfg_log_level,
-                                                    "trace".to_string(),
-                                                    "trace",
-                                                );
-                                            });
-                                        track(
-                                            level_before,
-                                            &ui_state.cfg_log_level,
-                                            &mut ui_state.settings_dirty,
-                                            &mut settings_changed,
-                                        );
-                                    });
-
-                                    ui.add_space(8.0);
-
-                                    // Timestamps
-                                    let old_timestamps = ui_state.cfg_timestamps;
-                                    ui.checkbox(
-                                        &mut ui_state.cfg_timestamps,
-                                        RichText::new("Show Timestamps")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_timestamps,
-                                        &ui_state.cfg_timestamps,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-
-                                    ui.add_space(8.0);
-
-                                    // Log fader events
-                                    let old_fader_events = ui_state.cfg_log_fader_events;
-                                    ui.checkbox(
-                                        &mut ui_state.cfg_log_fader_events,
-                                        RichText::new("Log Fader Events")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_fader_events,
-                                        &ui_state.cfg_log_fader_events,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-
-                                    ui.add_space(8.0);
-
-                                    // Log device info
-                                    let old_device_info = ui_state.cfg_log_device_info;
-                                    ui.checkbox(
-                                        &mut ui_state.cfg_log_device_info,
-                                        RichText::new("Log Device Info")
-                                            .size(13.0)
-                                            .color(theme::TEXT_PRIMARY),
-                                    );
-                                    track(
-                                        old_device_info,
-                                        &ui_state.cfg_log_device_info,
-                                        &mut ui_state.settings_dirty,
-                                        &mut settings_changed,
-                                    );
-                                });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // ===== SAVE BUTTON =====
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Save Settings")
-                                                .size(14.0)
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(theme::ACCENT_BLUE),
-                                    )
-                                    .clicked()
-                                {
-                                    ui_state.save_button_clicked = true;
-                                }
-
-                                if ui_state.settings_dirty {
-                                    ui.label(
-                                        RichText::new("Unsaved changes")
-                                            .size(12.0)
-                                            .color(theme::ACCENT_ORANGE),
-                                    );
-                                }
-
-                                // Show save message if present
-                                if let Some((msg, instant)) = &ui_state.settings_save_message {
-                                    if instant.elapsed().as_secs() < 3 {
-                                        let is_success = msg.starts_with("SUCCESS:");
-                                        ui.label(RichText::new(msg).size(12.0).color(
-                                            if is_success {
-                                                theme::ACCENT_GREEN
-                                            } else {
-                                                theme::ACCENT_RED
-                                            },
-                                        ));
-                                    }
-                                }
-                            });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // ===== ABOUT SECTION =====
-                            render_section_header(ui, "About", theme::TEXT_SECONDARY);
-                            ui.add_space(8.0);
-
-                            ui.label(
-                                RichText::new("nanoKontrol2 Volume Controller")
-                                    .size(14.0)
-                                    .color(theme::TEXT_SECONDARY),
-                            );
-
-                            ui.label(
-                                RichText::new("MIDI-controlled audio volume management")
-                                    .size(12.0)
-                                    .color(theme::TEXT_MUTED),
-                            );
-
-                            ui.add_space(8.0);
-
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Config file:")
-                                        .size(12.0)
-                                        .color(theme::TEXT_MUTED),
-                                );
-                                ui.label(
-                                    RichText::new(&ui_state.config_path)
-                                        .size(12.0)
-                                        .color(theme::ACCENT_BLUE),
-                                );
-                            });
-
-                            ui.add_space(8.0);
+    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Config)) {
+        self.state.update(cx, |state, cx| state.edit(cx, change));
+    }
+
+    // ---- controls ----
+
+    fn input(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(InputState) -> InputState,
+        on_event: impl Fn(&mut Self, &InputEvent, &str, &mut Context<Self>) + 'static,
+    ) -> Entity<InputState> {
+        if let Some((input, _)) = self.inputs.get(key) {
+            return input.clone();
+        }
+        let input = cx.new(|cx| build(InputState::new(window, cx)));
+        let subscription = cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+            let value = input.read(cx).value();
+            on_event(this, event, &value, cx);
+        });
+        self.inputs
+            .insert(key.to_string(), (input.clone(), subscription));
+        input
+    }
+
+    /// A field in an "add" row, read when the row's button is pressed.
+    fn blank(
+        &mut self,
+        key: &'static str,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Input {
+        let state = self.input(
+            key,
+            window,
+            cx,
+            |i| i.placeholder(placeholder),
+            |_, _, _, _| {},
+        );
+        Input::new(&state).small()
+    }
+
+    fn text(&self, key: &str, cx: &App) -> String {
+        self.inputs
+            .get(key)
+            .map(|(input, _)| input.read(cx).value().trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn set_text(&mut self, key: &str, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((input, _)) = self.inputs.get(key) {
+            let text = text.to_string();
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fill_new_app(
+        &mut self,
+        cc: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text("new-app-cc", cc, window, cx);
+        self.set_text("new-app-name", name, window, cx);
+    }
+
+    /// Records the outcome of an "add" row, clearing its fields on success.
+    fn finish_add(
+        &mut self,
+        row: &'static str,
+        fields: &[&str],
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.errors.remove(row);
+                for field in fields {
+                    self.set_text(field, "", window, cx);
+                }
+            }
+            Err(message) => {
+                self.errors.insert(row, message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn error(&self, row: &str, cx: &App) -> Option<Div> {
+        self.errors.get(row).map(|message| {
+            div()
+                .text_size(px(12.))
+                .text_color(cx.theme().red)
+                .child(message.clone())
+        })
+    }
+
+    fn switch(
+        &self,
+        label: &'static str,
+        hint: &'static str,
+        on: bool,
+        cx: &mut Context<Self>,
+        set: impl Fn(&mut Config, bool) + 'static,
+    ) -> Div {
+        let control = Switch::new(label)
+            .checked(on)
+            .accessibility_label(label)
+            .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                let on = *on;
+                this.edit(cx, |config| set(config, on));
+            }));
+        row(label, hint, control, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn number(
+        &mut self,
+        label: &'static str,
+        hint: &'static str,
+        value: f64,
+        (min, max): (f64, f64),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        set: impl Fn(&mut Config, f64) + 'static,
+    ) -> Div {
+        let input = self.input(
+            label,
+            window,
+            cx,
+            |input| {
+                input
+                    .default_value(value.to_string())
+                    .min(min)
+                    .max(max)
+                    .step(1.0)
+            },
+            move |this, event, text, cx| {
+                // Skip half-typed and out-of-range values rather than clamping: "12" on
+                // the way to "1200" must not shrink the window.
+                if let (InputEvent::Change, Ok(value)) = (event, text.parse::<f64>()) {
+                    if (min..=max).contains(&value) {
+                        this.edit(cx, |config| set(config, value));
+                    }
+                }
+            },
+        );
+        let control = div()
+            .w(px(140.))
+            .child(NumberInput::new(&input).small().accessibility_label(label));
+        row(label, hint, control, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select(
+        &mut self,
+        label: &'static str,
+        hint: &'static str,
+        mut options: Vec<String>,
+        selected: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        set: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) -> Div {
+        // Keep showing a configured value that isn't available right now.
+        if !selected.is_empty() && !options.contains(&selected) {
+            options.insert(0, selected.clone());
+        }
+        let picker = self.pickers.entry(label).or_insert_with(|| {
+            Picker::new(window, cx, move |this: &mut Self, value, _, cx| {
+                set(this, value.to_string(), cx)
+            })
+        });
+        let options = options.into_iter().map(Into::into).collect();
+        picker.sync(options, Some(&selected), window, cx);
+        let control = div().w(px(280.)).child(
+            Select::new(&picker.state)
+                .small()
+                .accessibility_label(label),
+        );
+        row(label, hint, control, cx)
+    }
+
+    // ---- sections ----
+
+    fn mapping_card(
+        &mut self,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (title, hint, cc_field, name_field, name_hint) = match target {
+            Target::Sink => (
+                "Audio sinks",
+                "Faders that set a sink's volume",
+                "new-sink-cc",
+                "new-sink-name",
+                "Sink name",
+            ),
+            Target::App => (
+                "Applications",
+                "Faders that set one app's volume",
+                "new-app-cc",
+                "new-app-name",
+                "App name",
+            ),
+        };
+        let config = &self.state.read(cx).config;
+        let entries = match target {
+            Target::Sink => config.get_sink_labels(),
+            Target::App => config.get_app_labels(),
+        };
+        let suggestions: Vec<String> = match target {
+            Target::Sink => self
+                .state
+                .read(cx)
+                .graph
+                .sink_names
+                .iter()
+                .filter(|name| !entries.iter().any(|(_, mapped)| mapped == *name))
+                .cloned()
+                .collect(),
+            Target::App => Vec::new(),
+        };
+
+        let mut card = card(title, hint, cx);
+        for (cc, name) in entries {
+            let key = format!("{}:{cc}", target.key());
+            let input = self.input(
+                &key,
+                window,
+                cx,
+                |input| input.default_value(name.clone()),
+                move |this, event, text, cx| match event {
+                    InputEvent::Change => {
+                        let text = text.to_string();
+                        this.edit(cx, |config| {
+                            target.table(config).insert(format!("cc_{cc}"), text);
                         });
-                });
-        });
-
-    // Render the MIDI UI modal
-    render_midi_ui_modal(ui_state, ctx);
-
-    settings_changed
-}
-
-fn render_section_header(ui: &mut egui::Ui, text: &str, color: Color32) {
-    ui.label(
-        RichText::new(format!("[{}]", text.to_uppercase()))
-            .size(15.0)
-            .color(color)
-            .strong(),
-    );
-}
-pub fn render_midi_ui_modal(ui_state: &mut UiState, ctx: &egui::Context) {
-    if ui_state.show_midi_ui_modal {
-        // Load and display the image
-        let image_bytes = include_bytes!("../../assets/korg_detailed.png");
-
-        // Load texture and dimensions if not already loaded
-        if ui_state.midi_ui_texture.is_none() {
-            if let Ok(image) = image::load_from_memory(image_bytes) {
-                let image_rgba = image.to_rgba8();
-                let width = image_rgba.width() as f32;
-                let height = image_rgba.height() as f32;
-                let size = [image_rgba.width() as usize, image_rgba.height() as usize];
-                let pixels = image_rgba.to_vec();
-
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
-
-                let texture = ctx.load_texture("midi_ui_texture", color_image, Default::default());
-                ui_state.midi_ui_texture = Some(texture);
-                ui_state.midi_ui_dimensions = Some([width, height]);
-            }
+                    }
+                    // Route audio only once the name is complete.
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.state.update(cx, |state, cx| state.remap(cx));
+                    }
+                    InputEvent::Focus => {}
+                },
+            );
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(cc_label(cc, cx))
+                    .child(div().flex_1().child(Input::new(&input).small()))
+                    .child(
+                        icon_button(
+                            format!("remove-{key}"),
+                            IconName::Trash,
+                            format!("Remove CC {cc}"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.inputs.remove(&key);
+                            this.edit(cx, |config| {
+                                target.table(config).remove(&format!("cc_{cc}"));
+                            });
+                            this.state.update(cx, |state, cx| state.remap(cx));
+                        })),
+                    ),
+            );
         }
 
-        // Get dimensions for the modal size
-        let modal_size = ui_state.midi_ui_dimensions.unwrap_or([800.0, 600.0]);
+        card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(56.))
+                        .child(self.blank(cc_field, "CC", window, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(self.blank(name_field, name_hint, window, cx)),
+                )
+                .child(
+                    Button::new(target.key())
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("Add")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let result = this.add_mapping(target, cc_field, name_field, cx);
+                            let fields = [cc_field, name_field];
+                            this.finish_add(target.key(), &fields, result, window, cx);
+                        })),
+                ),
+        )
+        .children(self.error(target.key(), cx))
+        .when(!suggestions.is_empty(), |this| {
+            this.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Available:")
+                    .children(suggestions.into_iter().map(|name| {
+                        Button::new(SharedString::from(format!("use-{name}")))
+                            .ghost()
+                            .xsmall()
+                            .label(name.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_text(name_field, &name, window, cx)
+                            }))
+                    })),
+            )
+        })
+        .when(target == Target::App, |this| {
+            this.child(row(
+                "Map playing apps",
+                "Gives every app now playing audio a free CC",
+                Button::new("auto-assign")
+                    .small()
+                    .outline()
+                    .label("Auto-assign")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |state, cx| state.auto_assign(cx))
+                    })),
+                cx,
+            ))
+        })
+        .into_any_element()
+    }
 
-        egui::Window::new("MIDI UI Layout")
-            .collapsible(false)
-            .resizable(true)
-            .default_size(modal_size)
-            .open(&mut ui_state.show_midi_ui_modal)
-            .show(ctx, |ui| {
-                // Display the texture if available
-                if let Some(texture) = &ui_state.midi_ui_texture {
-                    ui.image(texture);
+    fn free_cc(&self, field: &str, cx: &App) -> Result<u8, String> {
+        let cc = parse_cc(&self.text(field, cx))?;
+        if self.state.read(cx).config.used_ccs().contains(&cc) {
+            return Err(format!("CC {cc} is already assigned"));
+        }
+        Ok(cc)
+    }
+
+    fn add_mapping(
+        &mut self,
+        target: Target,
+        cc_field: &str,
+        name_field: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let cc = self.free_cc(cc_field, cx)?;
+        let name = self.text(name_field, cx);
+        if name.is_empty() {
+            return Err("Enter a name".to_string());
+        }
+        self.edit(cx, |config| {
+            target.table(config).insert(format!("cc_{cc}"), name);
+        });
+        self.state.update(cx, |state, cx| state.remap(cx));
+        Ok(())
+    }
+
+    fn add_mute(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let button = self.free_cc("new-mute-button", cx)?;
+        let fader = parse_cc(&self.text("new-mute-fader", cx))?;
+        let config = &self.state.read(cx).config;
+        if !config.get_cc_mapping().contains_key(&fader) {
+            return Err(format!("CC {fader} isn't mapped to a sink or app"));
+        }
+        self.edit(cx, |config| {
+            let buttons = &mut config.midi_controls.mute_buttons;
+            buttons.insert(format!("cc_{button}"), fader);
+        });
+        self.state.update(cx, |state, cx| state.remap(cx));
+        Ok(())
+    }
+
+    fn mappings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let config = &self.state.read(cx).config;
+        let names = config.get_cc_mapping();
+        let mut mutes: Vec<(u8, u8)> = config
+            .midi_controls
+            .mute_buttons
+            .iter()
+            .filter_map(|(key, fader)| Some((parse_cc_key(key)?, *fader)))
+            .collect();
+        mutes.sort();
+
+        let mut mute_card = card("Mute buttons", "Controller buttons that mute a fader", cx);
+        for (button, fader) in mutes {
+            let name = names.get(&fader).cloned();
+            mute_card = mute_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(cc_label(button, cx))
+                    .child(div().flex_1().child(match name {
+                        Some(name) => format!("mutes {name} (CC {fader})"),
+                        None => format!("mutes CC {fader}, which isn't mapped"),
+                    }))
+                    .child(
+                        icon_button(
+                            format!("remove-mute-{button}"),
+                            IconName::Trash,
+                            format!("Remove mute button CC {button}"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.edit(cx, |config| {
+                                let buttons = &mut config.midi_controls.mute_buttons;
+                                buttons.remove(&format!("cc_{button}"));
+                            });
+                            this.state.update(cx, |state, cx| state.remap(cx));
+                        })),
+                    ),
+            );
+        }
+        let mute_card = mute_card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(110.)).child(self.blank(
+                        "new-mute-button",
+                        "Button CC",
+                        window,
+                        cx,
+                    )))
+                    .child(div().w(px(110.)).child(self.blank(
+                        "new-mute-fader",
+                        "Fader CC",
+                        window,
+                        cx,
+                    )))
+                    .child(
+                        Button::new("add-mute")
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("Add")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let result = this.add_mute(cx);
+                                let fields = ["new-mute-button", "new-mute-fader"];
+                                this.finish_add("mute", &fields, result, window, cx);
+                            })),
+                    ),
+            )
+            .children(self.error("mute", cx));
+
+        let layout = card("Controller layout", "", cx).child(row(
+            "Which control sends which CC",
+            "",
+            Button::new("show-layout")
+                .small()
+                .outline()
+                .label("Show layout")
+                .on_click(|_, window, cx| show_controller_layout(window, cx)),
+            cx,
+        ));
+
+        vec![
+            self.mapping_card(Target::Sink, window, cx),
+            self.mapping_card(Target::App, window, cx),
+            mute_card.into_any_element(),
+            layout.into_any_element(),
+        ]
+    }
+
+    fn presets(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let config = &self.state.read(cx).config;
+        let active = config.active_preset.clone();
+        let names: Vec<String> = config.presets.iter().map(|p| p.name.clone()).collect();
+
+        let mut card = card(
+            "Volume presets",
+            "Saved fader levels. Mutes are not part of a preset.",
+            cx,
+        );
+        for (i, name) in names.into_iter().enumerate() {
+            let is_active = active.as_deref() == Some(name.as_str());
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .when(is_active, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().green)
+                                .child("Active"),
+                        )
+                    })
+                    .child(
+                        Button::new(("apply-preset", i))
+                            .small()
+                            .outline()
+                            .label("Apply")
+                            .on_click(cx.listener({
+                                let name = name.clone();
+                                move |this, _, _, cx| {
+                                    this.state
+                                        .update(cx, |state, cx| state.apply_preset(&name, cx))
+                                }
+                            })),
+                    )
+                    .child(
+                        icon_button(
+                            format!("remove-preset-{i}"),
+                            IconName::Trash,
+                            format!("Delete preset {name}"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.edit(cx, |config| config.presets.retain(|p| p.name != name))
+                        })),
+                    ),
+            );
+        }
+        let card = card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(self.blank(
+                        "new-preset",
+                        "Name for the current levels",
+                        window,
+                        cx,
+                    )))
+                    .child(
+                        Button::new("add-preset")
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("Add preset")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let name = this.text("new-preset", cx);
+                                let result = this
+                                    .state
+                                    .update(cx, |state, cx| state.save_preset(&name, cx));
+                                this.finish_add("preset", &["new-preset"], result, window, cx);
+                            })),
+                    ),
+            )
+            .children(self.error("preset", cx));
+        vec![card.into_any_element()]
+    }
+
+    fn fader_rows(&self, is_sink: bool, cx: &mut Context<Self>) -> Vec<Div> {
+        let state = self.state.read(cx);
+        let faders: Vec<(u8, String, bool)> = state
+            .ordered(is_sink)
+            .into_iter()
+            .map(|c| (c.cc, c.name.clone(), state.is_hidden(c.cc)))
+            .collect();
+        let last = faders.len().saturating_sub(1);
+        faders
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cc, name, hidden))| {
+                let mover = |later: bool, enabled: bool, cx: &mut Context<Self>| {
+                    let (icon, word) = if later {
+                        (IconName::ChevronDown, "later")
+                    } else {
+                        (IconName::ChevronUp, "earlier")
+                    };
+                    icon_button(
+                        format!("move-{word}-{cc}"),
+                        icon,
+                        format!("Move {name} {word}"),
+                    )
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.move_channel(is_sink, cc, later, cx))
+                    }))
+                };
+                let (up, down) = (mover(false, i > 0, cx), mover(true, i < last, cx));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(cc_label(cc, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(hidden, |this| this.text_color(cx.theme().muted_foreground))
+                            .child(name.clone()),
+                    )
+                    .child(up)
+                    .child(down)
+                    .child(
+                        Switch::new(SharedString::from(format!("show-{cc}")))
+                            .checked(!hidden)
+                            .accessibility_label(format!("Show {name}"))
+                            .on_change(cx.listener(move |this, show: &bool, _, cx| {
+                                let show = *show;
+                                this.edit(cx, |config| {
+                                    config.ui.hidden_faders.retain(|hidden| *hidden != cc);
+                                    if !show {
+                                        config.ui.hidden_faders.push(cc);
+                                    }
+                                })
+                            })),
+                    )
+            })
+            .collect()
+    }
+
+    fn display(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let ui = self.state.read(cx).config.ui.clone();
+        let strings = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let sinks = self
+            .state
+            .read(cx)
+            .config
+            .get_sink_labels()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        let monitored = spectrum_sink(&self.state.read(cx).config);
+        let theme_name = ui.theme.clone().unwrap_or_default().to_lowercase();
+        let theme_name = if theme::NAMES.contains(&theme_name.as_str()) {
+            theme_name
+        } else {
+            theme::NAMES[0].to_string()
+        };
+
+        let appearance = card("Appearance", "", cx)
+            .child(self.select(
+                "Theme",
+                "",
+                strings(&theme::NAMES),
+                theme_name,
+                window,
+                cx,
+                |this, name, cx| this.edit(cx, |c| c.ui.theme = Some(name)),
+            ))
+            .child(self.number(
+                "Window width",
+                "",
+                ui.window_width.unwrap_or(1000) as f64,
+                (400., 3000.),
+                window,
+                cx,
+                |c, v| c.ui.window_width = Some(v as u32),
+            ))
+            .child(self.number(
+                "Window height",
+                "",
+                ui.window_height.unwrap_or(800) as f64,
+                (300., 2000.),
+                window,
+                cx,
+                |c, v| c.ui.window_height = Some(v as u32),
+            ))
+            .child(self.switch(
+                "Routing page",
+                "",
+                ui.show_graph.unwrap_or(true),
+                cx,
+                |c, on| c.ui.show_graph = Some(on),
+            ))
+            .child(self.switch(
+                "Status bar",
+                "Controller and audio health at the bottom of the window",
+                ui.show_device_health.unwrap_or(true),
+                cx,
+                |c, on| c.ui.show_device_health = Some(on),
+            ));
+
+        let faders = card("Faders", "Order and visibility in the Mixer", cx)
+            .children(self.fader_rows(true, cx))
+            .children(self.fader_rows(false, cx));
+
+        let shown = ui.show_spectrum.unwrap_or(true);
+        let mut spectrum =
+            card("Spectrum", "", cx).child(self.switch("Show spectrum", "", shown, cx, |c, on| {
+                c.ui.show_spectrum = Some(on)
+            }));
+        if shown {
+            spectrum = spectrum
+                .child(self.select(
+                    "Monitored sink",
+                    "",
+                    sinks,
+                    monitored,
+                    window,
+                    cx,
+                    |this, name, cx| this.edit(cx, |c| c.ui.spectrum_sink_name = Some(name)),
+                ))
+                .child(
+                    self.select(
+                        "Colours",
+                        "",
+                        strings(&visualizer::PALETTES),
+                        ui.spectrum_color_palette
+                            .clone()
+                            .unwrap_or_else(|| "neon".to_string()),
+                        window,
+                        cx,
+                        |this, name, cx| {
+                            this.edit(cx, |c| c.ui.spectrum_color_palette = Some(name))
+                        },
+                    ),
+                )
+                .child(self.switch(
+                    "Stereo",
+                    "Split each band into left and right",
+                    ui.spectrum_stereo_mode.unwrap_or(false),
+                    cx,
+                    |c, on| c.ui.spectrum_stereo_mode = Some(on),
+                ))
+                .child(self.switch(
+                    "Waterfall",
+                    "Recent history under the bars",
+                    ui.spectrum_show_waterfall.unwrap_or(false),
+                    cx,
+                    |c, on| c.ui.spectrum_show_waterfall = Some(on),
+                ))
+                .child(self.switch(
+                    "Note labels",
+                    "",
+                    ui.spectrum_show_labels.unwrap_or(true),
+                    cx,
+                    |c, on| c.ui.spectrum_show_labels = Some(on),
+                ))
+                .child(self.number(
+                    "Attack",
+                    "How fast bars rise (4–64)",
+                    ui.spectrum_attack.unwrap_or(visualizer::DEFAULT_ATTACK) as f64,
+                    (4., 64.),
+                    window,
+                    cx,
+                    |c, v| c.ui.spectrum_attack = Some(v as f32),
+                ))
+                .child(self.number(
+                    "Release",
+                    "How fast bars fall (1–36)",
+                    ui.spectrum_release.unwrap_or(visualizer::DEFAULT_RELEASE) as f64,
+                    (1., 36.),
+                    window,
+                    cx,
+                    |c, v| c.ui.spectrum_release = Some(v as f32),
+                ));
+        }
+
+        vec![
+            appearance.into_any_element(),
+            faders.into_any_element(),
+            spectrum.into_any_element(),
+        ]
+    }
+
+    fn audio(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let audio = self.state.read(cx).config.audio.clone();
+        let curves = ["linear", "logarithmic", "soft-takeover", "inertia"];
+        let card = card("Audio", "", cx)
+            .child(self.select(
+                "Volume response",
+                "How fader travel maps to volume",
+                curves.map(String::from).to_vec(),
+                audio.volume_curve.unwrap_or_else(|| "linear".to_string()),
+                window,
+                cx,
+                |this, name, cx| this.edit(cx, |c| c.audio.volume_curve = Some(name)),
+            ))
+            .child(self.number(
+                "Debounce (ms)",
+                "Ignores tiny fader changes closer together than this",
+                audio.debounce_ms.unwrap_or(0) as f64,
+                (0., 1000.),
+                window,
+                cx,
+                |c, v| c.audio.debounce_ms = Some(v as u32),
+            ))
+            .child(self.number(
+                "App search interval (s)",
+                "",
+                audio.applications_sink_search.unwrap_or(10) as f64,
+                (1., 120.),
+                window,
+                cx,
+                |c, v| c.audio.applications_sink_search = Some(v as u64),
+            ));
+        vec![card.into_any_element()]
+    }
+
+    fn system(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let config = self.state.read(cx).config.clone();
+        let path = self.state.read(cx).config_path().to_string();
+
+        let tray_on = config.ui.enable_tray.unwrap_or(false);
+        let mut tray = card("System tray", "", cx).child(self.switch(
+            "Tray icon",
+            "Takes effect after a restart",
+            tray_on,
+            cx,
+            |c, on| c.ui.enable_tray = Some(on),
+        ));
+        if tray_on {
+            tray = tray
+                .child(self.switch(
+                    "Close to tray",
+                    "Closing or minimising the window keeps the controller working",
+                    config.ui.close_to_tray.unwrap_or(false),
+                    cx,
+                    |c, on| c.ui.close_to_tray = Some(on),
+                ))
+                .child(self.switch(
+                    "Start in tray",
+                    "",
+                    config.ui.start_minimized.unwrap_or(false),
+                    cx,
+                    |c, on| c.ui.start_minimized = Some(on),
+                ));
+        }
+
+        let logging_on = config.logging.enabled.unwrap_or(true);
+        let mut logging =
+            card("Logging", "", cx).child(self.switch("Logging", "", logging_on, cx, |c, on| {
+                c.logging.enabled = Some(on);
+                if !on {
+                    c.ui.show_console = Some(false);
                 }
-            });
+            }));
+        if logging_on {
+            let levels = ["error", "warn", "info", "debug", "trace"];
+            logging = logging
+                .child(self.switch(
+                    "Console page",
+                    "",
+                    config.ui.show_console.unwrap_or(false),
+                    cx,
+                    |c, on| c.ui.show_console = Some(on),
+                ))
+                .child(self.switch(
+                    "Timestamps",
+                    "",
+                    config.logging.timestamps.unwrap_or(true),
+                    cx,
+                    |c, on| c.logging.timestamps = Some(on),
+                ))
+                .child(self.switch(
+                    "Log fader moves",
+                    "",
+                    config.logging.log_fader_events.unwrap_or(true),
+                    cx,
+                    |c, on| c.logging.log_fader_events = Some(on),
+                ))
+                .child(self.select(
+                    "Terminal log level",
+                    "",
+                    levels.map(String::from).to_vec(),
+                    config.logging.log_level.unwrap_or_else(|| "info".into()),
+                    window,
+                    cx,
+                    |this, name, cx| this.edit(cx, |c| c.logging.log_level = Some(name)),
+                ))
+                .child(self.number(
+                    "Console lines kept",
+                    "",
+                    config.ui.max_console_lines.unwrap_or(1000) as f64,
+                    (10., 10000.),
+                    window,
+                    cx,
+                    |c, v| c.ui.max_console_lines = Some(v as usize),
+                ));
+        }
+
+        let muted = cx.theme().muted_foreground;
+        let about = card("About", "", cx)
+            .child(format!(
+                "nanoKontrol2 Volume Controller {}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(format!("Config file: {path}")),
+            );
+        vec![
+            tray.into_any_element(),
+            logging.into_any_element(),
+            about.into_any_element(),
+        ]
+    }
+}
+
+fn show_controller_layout(window: &mut Window, cx: &mut App) {
+    let bytes = include_bytes!("../../assets/korg_detailed.png");
+    let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title("nanoKontrol2 layout")
+            .w(px(640.))
+            .child(img(image.clone()).w(px(576.)).h(px(161.)))
+    });
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cards = match self.section {
+            Section::Mappings => self.mappings(window, cx),
+            Section::Presets => self.presets(window, cx),
+            Section::Display => self.display(window, cx),
+            Section::Audio => self.audio(window, cx),
+            Section::System => self.system(window, cx),
+        };
+        let dirty = self.state.read(cx).dirty;
+        let selected = Section::ALL
+            .iter()
+            .position(|(section, _)| *section == self.section)
+            .unwrap_or(0);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div().flex_none().px_4().pt_4().child(
+                    TabBar::new("settings-sections")
+                        .underline()
+                        .selected_index(selected)
+                        .on_click(cx.listener(|this, index: &usize, _, cx| {
+                            this.section = Section::ALL[*index].0;
+                            cx.notify();
+                        }))
+                        .children(Section::ALL.map(|(_, label)| Tab::new().label(label))),
+                ),
+            )
+            .child(
+                div()
+                    // Each section keeps its own scroll position.
+                    .id(Section::ALL[selected].1)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .w_full()
+                            .max_w(px(760.))
+                            .children(cards),
+                    ),
+            )
+            .when(dirty, |this| {
+                let theme = cx.theme();
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .bg(theme.group_box)
+                        .child("Unsaved changes")
+                        .child(
+                            Button::new("save")
+                                .primary()
+                                .small()
+                                .label("Save")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |state, cx| {
+                                        state.remap(cx);
+                                        state.save(cx);
+                                    });
+                                })),
+                        ),
+                )
+            })
     }
 }

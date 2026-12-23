@@ -1,294 +1,285 @@
-//! Read-only routing view: programs on the left, the software sinks they're playing
-//! through in the middle, and the hardware device(s) those sinks actually reach on the
-//! right — connected by animated lines showing audio flowing left to right. A much
-//! simplified stand-in for something like qpwgraph — no drag-to-reconnect, but nodes can
-//! be dragged around to untangle overlapping boxes/lines.
+//! Read-only routing view: programs on the left, the software sinks they play through in
+//! the middle, and the hardware those sinks reach on the right. Dots travel along each
+//! connection in the direction audio flows. Nodes can be dragged to untangle them.
 
-use super::theme;
-use crate::ui::UiState;
-use egui::{
-    pos2, vec2, Align2, CentralPanel, Color32, Context, FontId, Frame, Id, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui,
+use crate::app::AppState;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    canvas, div, fill, point, px, size, Bounds, Context, Entity, FontWeight, Hsla, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, Render, Subscription,
+    Window,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Instant;
 
 const NODE_WIDTH: f32 = 210.0;
 const NODE_HEIGHT: f32 = 36.0;
 const ROW_GAP: f32 = 12.0;
 const COLUMN_GAP: f32 = 90.0;
-const SIDE_MARGIN: f32 = 20.0;
 
-pub fn render_graph_tab(ui_state: &mut UiState, ctx: &Context) {
-    // Keep the flow animation smooth while this tab is open — the app-wide repaint pacing
-    // otherwise backs off to a slow idle rate when nothing else is animating.
-    ctx.request_repaint_after(std::time::Duration::from_millis(16));
-    let time = ctx.input(|i| i.time);
+pub struct GraphView {
+    state: Entity<AppState>,
+    /// Where the user dragged nodes to, by node key.
+    moved: HashMap<String, Point<Pixels>>,
+    /// The node being dragged and where in it the pointer grabbed.
+    dragging: Option<(String, Point<Pixels>)>,
+    /// The drawing area as of the last frame.
+    area: Rc<Cell<Bounds<Pixels>>>,
+    started: Instant,
+    _observe: Subscription,
+}
 
-    CentralPanel::default()
-        .frame(Frame::default().fill(theme::BG_PRIMARY))
-        .show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(SIDE_MARGIN);
-                ui.label(
-                    RichText::new("Audio Routing")
-                        .size(15.0)
-                        .color(theme::TEXT_PRIMARY)
-                        .strong(),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("(drag boxes to rearrange)")
-                        .size(11.0)
-                        .color(theme::TEXT_MUTED),
-                );
-            });
-            ui.add_space(4.0);
+struct Node {
+    key: String,
+    label: String,
+    at: Point<Pixels>,
+    accent: Hsla,
+}
 
-            if ui_state.graph_streams.is_empty() && ui_state.graph_sinks.is_empty() {
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(SIDE_MARGIN);
-                    ui.label(
-                        RichText::new("No active audio streams or sinks detected.")
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
-                return;
+impl Node {
+    fn left(&self) -> Point<Pixels> {
+        self.at + point(px(0.), px(NODE_HEIGHT / 2.))
+    }
+    fn right(&self) -> Point<Pixels> {
+        self.at + point(px(NODE_WIDTH), px(NODE_HEIGHT / 2.))
+    }
+}
+
+impl GraphView {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        Self {
+            _observe: cx.observe(&state, |_, _, cx| cx.notify()),
+            state,
+            moved: HashMap::new(),
+            dragging: None,
+            area: Rc::new(Cell::new(Bounds::new(
+                Point::default(),
+                size(px(860.), px(500.)),
+            ))),
+            started: Instant::now(),
+        }
+    }
+
+    fn node(&self, key: String, label: &str, x: f32, row: usize, accent: Hsla) -> Node {
+        let default = point(px(x), px(row as f32 * (NODE_HEIGHT + ROW_GAP)));
+        Node {
+            at: self.moved.get(&key).copied().unwrap_or(default),
+            key,
+            label: label.to_string(),
+            accent,
+        }
+    }
+
+    fn drag(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, grab)) = &self.dragging else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.dragging = None;
+            return;
+        }
+        let area = self.area.get();
+        let at = event.position - area.origin - *grab;
+        let limit = |v: Pixels, space: Pixels, node: f32| v.min(space - px(node)).max(px(0.));
+        let at = point(
+            limit(at.x, area.size.width, NODE_WIDTH),
+            limit(at.y, area.size.height, NODE_HEIGHT),
+        );
+        self.moved.insert(key.clone(), at);
+        cx.notify();
+    }
+}
+
+impl Render for GraphView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (app_color, sink_color, hardware_color, flow) =
+            (theme.yellow, theme.blue, theme.magenta, theme.green);
+        let graph = &self.state.read(cx).graph;
+
+        let min_width = NODE_WIDTH * 3.0 + COLUMN_GAP * 2.0;
+        let right = f32::from(self.area.get().size.width).max(min_width) - NODE_WIDTH;
+
+        // A sink is hardware if some other sink loops back into it.
+        let hardware: HashSet<&str> = graph.routes.iter().map(|(_, hw)| hw.as_str()).collect();
+        let (hardware, software): (Vec<_>, Vec<_>) = graph
+            .sinks
+            .iter()
+            .partition(|(_, name)| hardware.contains(name.as_str()));
+
+        let streams: Vec<(Node, Option<u32>)> = graph
+            .streams
+            .iter()
+            .enumerate()
+            .map(|(row, (id, app, sink))| {
+                let key = format!("stream:{id}");
+                (self.node(key, app, 0.0, row, app_color), *sink)
+            })
+            .collect();
+        let sink_nodes: Vec<(u32, &str, Node)> = [
+            (&software, right / 2.0, sink_color),
+            (&hardware, right, hardware_color),
+        ]
+        .into_iter()
+        .flat_map(|(sinks, x, color)| {
+            sinks
+                .iter()
+                .enumerate()
+                .map(move |(row, (id, name))| (*id, name.as_str(), x, row, color))
+        })
+        .map(|(id, name, x, row, color)| {
+            let node = self.node(format!("sink:{id}"), name, x, row, color);
+            (id, name, node)
+        })
+        .collect();
+
+        let mut lines = Vec::new();
+        for (node, sink) in &streams {
+            if let Some((_, _, to)) = sink_nodes.iter().find(|(id, _, _)| Some(*id) == *sink) {
+                lines.push((node.right(), to.left(), flow));
             }
+        }
+        for (from, to) in &graph.routes {
+            let find = |name: &str| sink_nodes.iter().find(|(_, n, _)| *n == name);
+            if let (Some((_, _, from)), Some((_, _, to))) = (find(from), find(to)) {
+                lines.push((from.right(), to.left(), hardware_color));
+            }
+        }
 
-            let UiState {
-                graph_streams,
-                graph_sinks,
-                graph_loopback_routes,
-                graph_node_positions,
-                ..
-            } = ui_state;
+        let rows = streams.len().max(software.len()).max(hardware.len());
+        let empty = rows == 0;
+        let min_height = rows as f32 * (NODE_HEIGHT + ROW_GAP);
+        let nodes: Vec<Node> = streams
+            .into_iter()
+            .map(|(node, _)| node)
+            .chain(sink_nodes.into_iter().map(|(_, _, node)| node))
+            .collect();
+        let time = self.started.elapsed().as_secs_f32();
+        let area = self.area.clone();
 
-            // A sink is "hardware" if some other sink loops back into it (see
-            // `list_loopback_routes`); everything else is a software/virtual sink that
-            // apps route to directly.
-            let hardware_names: HashSet<&str> = graph_loopback_routes
-                .iter()
-                .map(|(_, hw)| hw.as_str())
-                .collect();
-            let software_sinks: Vec<&(u32, String)> = graph_sinks
-                .iter()
-                .filter(|(_, name)| !hardware_names.contains(name.as_str()))
-                .collect();
-            let hardware_sinks: Vec<&(u32, String)> = graph_sinks
-                .iter()
-                .filter(|(_, name)| hardware_names.contains(name.as_str()))
-                .collect();
-
-            ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
-                let row_count = graph_streams
-                    .len()
-                    .max(software_sinks.len())
-                    .max(hardware_sinks.len())
-                    .max(1);
-                // At least tall/wide enough to lay out every row/column, but never smaller
-                // than the visible viewport — otherwise dragging a box would be clamped
-                // well inside the window instead of filling it, whenever there are only a
-                // few nodes.
-                let canvas_height = (row_count as f32 * (NODE_HEIGHT + ROW_GAP) + ROW_GAP)
-                    .max(ui.available_height());
-                let canvas_width = ui
-                    .available_width()
-                    .max(SIDE_MARGIN * 2.0 + NODE_WIDTH * 3.0 + COLUMN_GAP * 2.0);
-
-                let (rect, _response) =
-                    ui.allocate_exact_size(vec2(canvas_width, canvas_height), Sense::hover());
-
-                let left_x = rect.left() + SIDE_MARGIN;
-                let right_x = rect.right() - SIDE_MARGIN - NODE_WIDTH;
-                let mid_x = left_x + (right_x - left_x) / 2.0;
-
-                // Program (left) nodes: remember each one's right-center point, keyed to
-                // the sink index it's currently routed to.
-                let mut stream_anchors: Vec<(Option<u32>, Pos2)> = Vec::new();
-                for (i, (input_idx, app_name, sink_idx)) in graph_streams.iter().enumerate() {
-                    let key = format!("stream:{}", input_idx);
-                    let default_rect = row_rect(rect, left_x, i);
-                    let node_rect = interactive_node(
-                        ui,
-                        graph_node_positions,
-                        &key,
-                        default_rect,
-                        rect,
-                        app_name,
-                        theme::ACCENT_ORANGE,
-                    );
-                    stream_anchors.push((*sink_idx, node_rect.right_center()));
-                }
-
-                // Software sink (middle) nodes: keyed both by index (for the program ->
-                // sink lines) and by name (for the sink -> hardware loopback lines).
-                let mut sink_left_by_index: HashMap<u32, Pos2> = HashMap::new();
-                let mut sink_right_by_name: HashMap<&str, Pos2> = HashMap::new();
-                for (i, (idx, name)) in software_sinks.iter().enumerate() {
-                    let key = format!("sink:{}", idx);
-                    let default_rect = row_rect(rect, mid_x, i);
-                    let node_rect = interactive_node(
-                        ui,
-                        graph_node_positions,
-                        &key,
-                        default_rect,
-                        rect,
-                        name,
-                        theme::ACCENT_BLUE,
-                    );
-                    sink_left_by_index.insert(*idx, node_rect.left_center());
-                    sink_right_by_name.insert(name.as_str(), node_rect.right_center());
-                }
-
-                // Hardware (right) nodes: keyed both ways too, since a program can in
-                // principle route straight to a hardware sink without a software sink in
-                // between.
-                let mut hw_left_by_index: HashMap<u32, Pos2> = HashMap::new();
-                let mut hw_left_by_name: HashMap<&str, Pos2> = HashMap::new();
-                for (i, (idx, name)) in hardware_sinks.iter().enumerate() {
-                    let key = format!("sink:{}", idx);
-                    let default_rect = row_rect(rect, right_x, i);
-                    let node_rect = interactive_node(
-                        ui,
-                        graph_node_positions,
-                        &key,
-                        default_rect,
-                        rect,
-                        name,
-                        theme::ACCENT_GOLD,
-                    );
-                    hw_left_by_index.insert(*idx, node_rect.left_center());
-                    hw_left_by_name.insert(name.as_str(), node_rect.left_center());
-                }
-
-                let painter = ui.painter();
-
-                // Programs -> whichever sink (software or hardware) they're routed to.
-                for (sink_idx, from) in stream_anchors {
-                    let Some(sink_idx) = sink_idx else { continue };
-                    let to = sink_left_by_index
-                        .get(&sink_idx)
-                        .or_else(|| hw_left_by_index.get(&sink_idx));
-                    if let Some(&to) = to {
-                        draw_flow_line(painter, from, to, time, theme::ACCENT_GREEN);
-                    }
-                }
-
-                // Software sinks -> the hardware they loop back into.
-                for (software_name, hardware_name) in graph_loopback_routes.iter() {
-                    let Some(&from) = sink_right_by_name.get(software_name.as_str()) else {
-                        continue;
-                    };
-                    let Some(&to) = hw_left_by_name.get(hardware_name.as_str()) else {
-                        continue;
-                    };
-                    draw_flow_line(painter, from, to, time, theme::ACCENT_GOLD);
-                }
-            });
-        });
+        div()
+            .size_full()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Routing"),
+                    )
+                    .child(div().text_color(theme.muted_foreground).child(if empty {
+                        "No audio streams or sinks detected."
+                    } else {
+                        "Apps → sinks → hardware. Drag boxes to rearrange."
+                    })),
+            )
+            .child(
+                div()
+                    .id("graph")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .min_w(px(min_width))
+                            .min_h(px(min_height))
+                            .on_mouse_move(cx.listener(Self::drag))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| this.dragging = None),
+                            )
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| area.set(bounds),
+                                    move |bounds, _, window, _| {
+                                        for (from, to, color) in lines {
+                                            let origin = bounds.origin;
+                                            paint_flow(
+                                                origin + from,
+                                                origin + to,
+                                                color,
+                                                time,
+                                                window,
+                                            );
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .children(nodes.into_iter().map(|node| {
+                                let key = node.key.clone();
+                                let at = node.at;
+                                div()
+                                    .absolute()
+                                    .left(at.x)
+                                    .top(at.y)
+                                    .w(px(NODE_WIDTH))
+                                    .h(px(NODE_HEIGHT))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(node.accent)
+                                    .bg(theme.group_box)
+                                    .cursor_grab()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                                            let grab = event.position - this.area.get().origin - at;
+                                            this.dragging = Some((key.clone(), grab));
+                                        }),
+                                    )
+                                    .child(div().w_full().truncate().child(node.label))
+                            })),
+                    ),
+            )
+    }
 }
 
-/// Renders one draggable node: looks up any saved custom position for `key` (falling back
-/// to `default_rect`'s position), lets the user drag it around (clamped to stay inside
-/// `canvas`), remembers the new position if dragged, and draws it. Returns the rect it was
-/// actually drawn at, for callers to anchor connection lines to.
-#[allow(clippy::too_many_arguments)]
-fn interactive_node(
-    ui: &mut Ui,
-    positions: &mut HashMap<String, Pos2>,
-    key: &str,
-    default_rect: Rect,
-    canvas: Rect,
-    label: &str,
-    accent: Color32,
-) -> Rect {
-    let top_left = positions.get(key).copied().unwrap_or(default_rect.min);
-    let mut node_rect = Rect::from_min_size(top_left, default_rect.size());
+/// Draws a curve from `from` to `to` with dots moving along it.
+fn paint_flow(from: Point<Pixels>, to: Point<Pixels>, color: Hsla, time: f32, window: &mut Window) {
+    const DOT_SPACING: f32 = 24.0;
+    const SPEED: f32 = 50.0; // pixels per second
+    let reach = ((to.x - from.x) / 2.).max(px(40.));
+    let (a, b) = (from + point(reach, px(0.)), to - point(reach, px(0.)));
 
-    let id = Id::new(("graph_node", key));
-    let response = ui.interact(node_rect, id, Sense::click_and_drag());
-    if response.dragged() {
-        let mut new_min = node_rect.min + response.drag_delta();
-        new_min.x = new_min
-            .x
-            .clamp(canvas.left(), canvas.right() - node_rect.width());
-        new_min.y = new_min
-            .y
-            .clamp(canvas.top(), canvas.bottom() - node_rect.height());
-        node_rect = Rect::from_min_size(new_min, node_rect.size());
-        positions.insert(key.to_string(), new_min);
+    let mut path = PathBuilder::stroke(px(1.5));
+    path.move_to(from);
+    path.cubic_bezier_to(to, a, b);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color.opacity(0.35));
     }
-
-    if response.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
-
-    draw_node(ui.painter(), node_rect, label, accent);
-    node_rect
-}
-
-/// Draws a connection as a dim base line plus a marching pattern of bright dashes that
-/// travel from `from` to `to` over time — a visual "audio is flowing this way" cue.
-fn draw_flow_line(painter: &egui::Painter, from: Pos2, to: Pos2, time: f64, color: Color32) {
-    const DASH_LEN: f32 = 8.0;
-    const GAP_LEN: f32 = 10.0;
-    const PERIOD: f32 = DASH_LEN + GAP_LEN;
-    const SPEED: f32 = 50.0; // pixels per second, from -> to
 
     let delta = to - from;
-    let length = delta.length();
-    if length < 1.0 {
-        return;
+    let length = f32::from(delta.x).hypot(f32::from(delta.y)).max(1.0);
+    let mut distance = (time * SPEED) % DOT_SPACING;
+    while distance < length {
+        let (t, u) = (distance / length, 1.0 - distance / length);
+        let at = |p: fn(&Point<Pixels>) -> Pixels| {
+            p(&from) * (u * u * u)
+                + p(&a) * (3.0 * u * u * t)
+                + p(&b) * (3.0 * u * t * t)
+                + p(&to) * (t * t * t)
+        };
+        let dot = Bounds::new(
+            point(at(|p| p.x) - px(2.), at(|p| p.y) - px(2.)),
+            size(px(4.), px(4.)),
+        );
+        window.paint_quad(fill(dot, color).corner_radii(px(2.)));
+        distance += DOT_SPACING;
     }
-    let dir = delta / length;
-
-    painter.line_segment([from, to], Stroke::new(1.5_f32, color.gamma_multiply(0.25)));
-
-    let phase = (time as f32 * SPEED).rem_euclid(PERIOD);
-    let mut pos = -phase;
-    while pos < length {
-        let seg_start = pos.max(0.0);
-        let seg_end = (pos + DASH_LEN).min(length);
-        if seg_end > seg_start {
-            painter.line_segment(
-                [from + dir * seg_start, from + dir * seg_end],
-                Stroke::new(2.5_f32, color),
-            );
-        }
-        pos += PERIOD;
-    }
-}
-
-fn row_rect(canvas: Rect, x: f32, row: usize) -> Rect {
-    let y = canvas.top() + ROW_GAP + row as f32 * (NODE_HEIGHT + ROW_GAP);
-    Rect::from_min_size(pos2(x, y), vec2(NODE_WIDTH, NODE_HEIGHT))
-}
-
-fn draw_node(painter: &egui::Painter, rect: Rect, label: &str, accent: Color32) {
-    painter.rect_filled(rect, 6.0, theme::BG_TERTIARY);
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.5_f32, accent), StrokeKind::Inside);
-
-    let text_pos = rect.left_center() + vec2(10.0, 0.0);
-    let max_chars = ((rect.width() - 20.0) / 7.0).max(1.0) as usize;
-    let display_label: std::borrow::Cow<str> = if label.chars().count() > max_chars {
-        format!(
-            "{}…",
-            label.chars().take(max_chars.saturating_sub(1)).collect::<String>()
-        )
-        .into()
-    } else {
-        label.into()
-    };
-
-    painter.text(
-        text_pos,
-        Align2::LEFT_CENTER,
-        display_label,
-        FontId::proportional(12.5),
-        theme::TEXT_PRIMARY,
-    );
 }

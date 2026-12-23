@@ -1,10 +1,24 @@
 #!/bin/bash
 set -e
+cd "$(dirname "$(readlink -f "$0")")"
+
+PACKAGES="pkg-config libpulse-dev libudev-dev libasound2-dev libdbus-1-dev
+    libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev"
+
+build() {
+    if ! command -v apt-get >/dev/null; then
+        echo "Not a Debian/Ubuntu system; make sure you have the equivalents of:" $PACKAGES
+    elif ! dpkg -s $PACKAGES >/dev/null 2>&1; then
+        sudo apt-get install -y $PACKAGES
+    fi
+    cargo build --release
+}
 
 case "${1:-install}" in
     install)
-        cargo build --release
-        sudo cp target/release/korg-midi-volume /usr/local/bin/
+        build
+        # `install` replaces the file, so this works while the app is running (`cp` fails)
+        sudo install -m 755 target/release/korg-midi-volume /usr/local/bin/
         mkdir -p ~/.local/share/applications
         cp korg-midi-volume.desktop ~/.local/share/applications/
         if [ -f assets/logo.png ]; then
@@ -26,6 +40,9 @@ case "${1:-install}" in
             | sudo tee /usr/lib/systemd/system-sleep/korg-audio-resume >/dev/null
         sudo chmod +x /usr/lib/systemd/system-sleep/korg-audio-resume
 
+        if pgrep -r R,S,D -x korg-midi-volum >/dev/null; then # 15-character name limit; skips zombies
+            echo "The app is still running the old version: quit it from the tray and start it again."
+        fi
         echo "Installed! You may need to log out/in for the icon to appear in the drawer."
         ;;
     uninstall)
@@ -43,8 +60,9 @@ case "${1:-install}" in
         echo "Uninstalled!"
         ;;
     reinstall)
-        "$0" uninstall
-        "$0" install
+        build # first, so a failed build leaves the installed app alone
+        ./setup.sh uninstall
+        ./setup.sh install
         ;;
     *)
         echo "Usage: $0 [install|uninstall|reinstall]"

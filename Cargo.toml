@@ -2,8 +2,9 @@
 name = "korg-midi-volume"
 version = "0.0.12"
 edition = "2021"
+rust-version = "1.100"
 description = "Control PipeWire audio volume using Korg nanoKontrol2 MIDI controller"
-authors = ["Your Name <your.email@example.com>"]
+authors = ["Francisco Coelho"]
 license = "MIT"
 repository = "https://github.com/yourusername/korg"
 keywords = ["midi", "audio", "pipewire", "korg"]
@@ -12,8 +13,7 @@ categories = ["multimedia::audio", "hardware-support"]
 [dependencies]
 midir = "0.9"
 ksni = "0.2"
-egui = "0.33"
-eframe = { version = "0.33", features = ["default_fonts"] }
+gpui-kit = "1.1.0"
 serde = { version = "1", features = ["derive"] }
 anyhow = "1.0"
 log = "0.4"
@@ -24,8 +24,14 @@ libpulse-binding = "2.28"
 libpulse-simple-binding = "2.28"
 shellexpand = "3.0"
 rustfft = "6.2"
-image = "0.24"
+
+[features]
+# In-process UI automation; see gpui_kit::driver. Off in normal builds.
+driver = ["gpui-kit/driver"]
+
+[dev-dependencies]
+gpui-kit = { version = "1.1.0", features = ["test-support"] }
 
 [profile.release]
 opt-level = 3
-lto = true
+lto = "thin"

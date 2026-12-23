@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
-fn parse_cc_key(key: &str) -> Option<u8> {
+pub fn parse_cc_key(key: &str) -> Option<u8> {
     key.strip_prefix("cc_")?.parse::<u8>().ok()
 }
 
@@ -65,7 +65,6 @@ pub struct UiConfig {
     pub theme: Option<String>,
     pub show_console: Option<bool>,
     pub max_console_lines: Option<usize>,
-    pub show_cc_assignments: Option<bool>,
     pub show_device_health: Option<bool>,
     pub show_graph: Option<bool>,
     pub show_spectrum: Option<bool>,
@@ -77,6 +76,14 @@ pub struct UiConfig {
     pub enable_tray: Option<bool>,
     pub close_to_tray: Option<bool>,
     pub start_minimized: Option<bool>,
+    pub spectrum_attack: Option<f32>,
+    pub spectrum_release: Option<f32>,
+    /// CCs of faders hidden from the Mixer.
+    #[serde(default)]
+    pub hidden_faders: Vec<u8>,
+    /// CCs in the order the Mixer shows them; unlisted faders follow in CC order.
+    #[serde(default)]
+    pub fader_order: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +96,18 @@ pub struct LoggingConfig {
 }
 
 impl Config {
+    /// Every CC claimed by a sink, application or mute button. A physical control sends one
+    /// CC, so the three lists must not share any.
+    pub fn used_ccs(&self) -> HashSet<u8> {
+        let midi = &self.midi_controls;
+        midi.sinks
+            .keys()
+            .chain(midi.applications.keys())
+            .chain(midi.mute_buttons.keys())
+            .filter_map(|key| parse_cc_key(key))
+            .collect()
+    }
+
     pub fn load_with_fallback(primary: &str, fallback: &str) -> Result<Self> {
         // Try primary path first
         if let Ok(content) = fs::read_to_string(primary) {
@@ -289,55 +308,42 @@ mod tests {
 
     #[test]
     fn preset_survives_save_and_load_from_disk() {
-        let path = std::env::temp_dir().join(format!(
-            "korg_preset_test_{}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("korg_preset_test_{}.toml", std::process::id()));
         let path_str = path.to_str().unwrap();
 
-        let config = Config::from_ui_state(
-            &[(0, "master_sink".to_string())],
-            &[],
-            &[],
-            true,
-            "master_sink",
-            "linear",
-            10,
-            10,
-            1000,
-            800,
-            "default",
-            false,
-            1000,
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            true,
-            "neon",
-            "master_sink",
-            true,
-            "info",
-            true,
-            true,
-            true,
-            false,
-            false,
-            false,
-            &[("Gaming".to_string(), vec![(0, 127)])],
-            Some("Gaming".to_string()),
-        );
+        let mut config = Config::default();
+        config.presets.push(PresetConfig {
+            name: "Say \"hi\" \\o/".to_string(),
+            values: HashMap::from([("cc_0".to_string(), 127u8)]),
+        });
+        config.active_preset = Some("Say \"hi\" \\o/".to_string());
 
         config.save_to_file(path_str).expect("save");
         let reloaded = Config::load_with_fallback(path_str, path_str).expect("load");
         let _ = fs::remove_file(&path);
 
         assert_eq!(reloaded.presets.len(), 1);
-        assert_eq!(reloaded.presets[0].name, "Gaming");
+        assert_eq!(reloaded.presets[0].name, "Say \"hi\" \\o/");
         assert_eq!(reloaded.presets[0].values.get("cc_0"), Some(&127));
-        assert_eq!(reloaded.active_preset.as_deref(), Some("Gaming"));
+        assert_eq!(reloaded.active_preset, config.active_preset);
+    }
+
+    #[test]
+    fn fader_layout_round_trips_and_old_files_still_load() {
+        let mut config = Config::default();
+        config.ui.hidden_faders = vec![1];
+        config.ui.fader_order = vec![16, 0];
+        config.ui.spectrum_attack = Some(12.0);
+        let text = config.to_toml_string().expect("serialize");
+        let reloaded: Config = toml::from_str(&text).expect("parse");
+        assert_eq!(reloaded.ui.hidden_faders, [1]);
+        assert_eq!(reloaded.ui.fader_order, [16, 0]);
+        assert_eq!(reloaded.ui.spectrum_attack, Some(12.0));
+
+        // The repo's sample config predates these keys.
+        let old: Config = toml::from_str(include_str!("../config.toml")).expect("old config");
+        assert!(old.ui.hidden_faders.is_empty() && old.ui.fader_order.is_empty());
     }
 }
 
@@ -372,7 +378,6 @@ impl Default for Config {
                 theme: Some("default".to_string()),
                 show_console: Some(false),
                 max_console_lines: Some(1000),
-                show_cc_assignments: Some(true),
                 show_device_health: Some(true),
                 show_graph: Some(true),
                 show_spectrum: Some(true),
@@ -384,6 +389,10 @@ impl Default for Config {
                 enable_tray: Some(false),
                 close_to_tray: Some(false),
                 start_minimized: Some(false),
+                spectrum_attack: None,
+                spectrum_release: None,
+                hidden_faders: Vec::new(),
+                fader_order: Vec::new(),
             },
             logging: LoggingConfig {
                 enabled: Some(true),
@@ -429,7 +438,7 @@ impl Config {
         // root-level key can go in this hand-written writer.
         if let Some(ref name) = self.active_preset {
             output.push_str("# Name of the preset that was active when settings were last saved\n");
-            output.push_str(&format!("active_preset = \"{}\"\n\n", name));
+            output.push_str(&format!("active_preset = {}\n\n", quoted(name)));
         }
 
         // MIDI Controls - Sinks
@@ -449,7 +458,7 @@ impl Config {
             a_num.cmp(&b_num)
         });
         for (key, value) in sink_entries {
-            output.push_str(&format!("{} = \"{}\"\n", key, value));
+            output.push_str(&format!("{} = {}\n", key, quoted(value)));
         }
         output.push('\n');
 
@@ -470,7 +479,7 @@ impl Config {
             a_num.cmp(&b_num)
         });
         for (key, value) in app_entries {
-            output.push_str(&format!("{} = \"{}\"\n", key, value));
+            output.push_str(&format!("{} = {}\n", key, quoted(value)));
         }
         output.push('\n');
 
@@ -507,12 +516,12 @@ impl Config {
             output.push_str(&format!("use_pipewire = {}\n", use_pipewire));
         }
         if let Some(ref default_sink) = self.audio.default_sink {
-            output.push_str(&format!("default_sink = \"{}\"\n", default_sink));
+            output.push_str(&format!("default_sink = {}\n", quoted(default_sink)));
         }
         output.push('\n');
         output.push_str("# Volume response mode (linear/logarithmic/soft-takeover/inertia)\n");
         if let Some(ref curve) = self.audio.volume_curve {
-            output.push_str(&format!("volume_curve = \"{}\"\n", curve));
+            output.push_str(&format!("volume_curve = {}\n", quoted(curve)));
         }
         output.push('\n');
         output.push_str(
@@ -538,7 +547,10 @@ impl Config {
             output.push_str(&format!("window_height = {}\n", height));
         }
         if let Some(ref theme) = self.ui.theme {
-            output.push_str(&format!("theme = \"{}\"  # default, dark, light\n", theme));
+            output.push_str(&format!(
+                "theme = {}  # default, midnight, sunset, ocean, light\n",
+                quoted(theme)
+            ));
         }
         output.push('\n');
         output.push_str("# Show console by default\n");
@@ -551,12 +563,13 @@ impl Config {
             output.push_str(&format!("max_console_lines = {}\n", lines));
         }
         output.push('\n');
-        output.push_str("# Show CC assignment strip in Control panel\n");
-        if let Some(show) = self.ui.show_cc_assignments {
-            output.push_str(&format!("show_cc_assignments = {}\n", show));
-        }
+        output.push_str(
+            "# Faders hidden from the Mixer, and the order faders are shown in (CC numbers)\n",
+        );
+        output.push_str(&format!("hidden_faders = {:?}\n", self.ui.hidden_faders));
+        output.push_str(&format!("fader_order = {:?}\n", self.ui.fader_order));
         output.push('\n');
-        output.push_str("# Show device health in Control panel\n");
+        output.push_str("# Show the device status bar\n");
         if let Some(show) = self.ui.show_device_health {
             output.push_str(&format!("show_device_health = {}\n", show));
         }
@@ -580,10 +593,16 @@ impl Config {
             output.push_str(&format!("spectrum_show_labels = {}\n", labels));
         }
         if let Some(ref palette) = self.ui.spectrum_color_palette {
-            output.push_str(&format!("spectrum_color_palette = \"{}\"\n", palette));
+            output.push_str(&format!("spectrum_color_palette = {}\n", quoted(palette)));
         }
         if let Some(ref sink_name) = self.ui.spectrum_sink_name {
-            output.push_str(&format!("spectrum_sink_name = \"{}\"\n", sink_name));
+            output.push_str(&format!("spectrum_sink_name = {}\n", quoted(sink_name)));
+        }
+        if let Some(attack) = self.ui.spectrum_attack {
+            output.push_str(&format!("spectrum_attack = {:?}\n", attack));
+        }
+        if let Some(release) = self.ui.spectrum_release {
+            output.push_str(&format!("spectrum_release = {:?}\n", release));
         }
         output.push('\n');
 
@@ -609,7 +628,7 @@ impl Config {
         output.push('\n');
         output.push_str("# Log level: off, error, warn, info, debug, trace\n");
         if let Some(ref level) = self.logging.log_level {
-            output.push_str(&format!("log_level = \"{}\"\n", level));
+            output.push_str(&format!("log_level = {}\n", quoted(level)));
         }
         output.push('\n');
         output.push_str("# Show timestamps in console\n");
@@ -631,12 +650,18 @@ impl Config {
         for preset in &self.presets {
             output.push('\n');
             output.push_str("[[presets]]\n");
-            output.push_str(&format!("name = \"{}\"\n", preset.name));
+            output.push_str(&format!("name = {}\n", quoted(&preset.name)));
             output.push_str("[presets.values]\n");
             let mut value_entries: Vec<_> = preset.values.iter().collect();
             value_entries.sort_by(|a, b| {
-                let a_num = a.0.strip_prefix("cc_").and_then(|s| s.parse::<u8>().ok()).unwrap_or(255);
-                let b_num = b.0.strip_prefix("cc_").and_then(|s| s.parse::<u8>().ok()).unwrap_or(255);
+                let a_num =
+                    a.0.strip_prefix("cc_")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(255);
+                let b_num =
+                    b.0.strip_prefix("cc_")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(255);
                 a_num.cmp(&b_num)
             });
             for (key, value) in value_entries {
@@ -646,107 +671,9 @@ impl Config {
 
         Ok(output)
     }
+}
 
-    /// Create a Config from UI state values
-    pub fn from_ui_state(
-        sinks: &[(u8, String)],
-        applications: &[(u8, String)],
-        mute_buttons: &[(u8, u8)],
-        use_pipewire: bool,
-        default_sink: &str,
-        volume_curve: &str,
-        debounce_ms: u32,
-        applications_sink_search: u64,
-        window_width: u32,
-        window_height: u32,
-        theme: &str,
-        show_console: bool,
-        max_console_lines: usize,
-        show_cc_assignments: bool,
-        show_device_health: bool,
-        show_graph: bool,
-        show_spectrum: bool,
-        spectrum_stereo_mode: bool,
-        spectrum_show_waterfall: bool,
-        spectrum_show_labels: bool,
-        spectrum_color_palette: &str,
-        spectrum_sink_name: &str,
-        logging_enabled: bool,
-        log_level: &str,
-        timestamps: bool,
-        log_fader_events: bool,
-        log_device_info: bool,
-        enable_tray: bool,
-        close_to_tray: bool,
-        start_minimized: bool,
-        presets: &[(String, Vec<(u8, u8)>)],
-        active_preset: Option<String>,
-    ) -> Self {
-        let mut sinks_map = HashMap::new();
-        for (cc, name) in sinks {
-            sinks_map.insert(format!("cc_{}", cc), name.clone());
-        }
-
-        let mut apps_map = HashMap::new();
-        for (cc, name) in applications {
-            apps_map.insert(format!("cc_{}", cc), name.clone());
-        }
-
-        let mut mute_map = HashMap::new();
-        for (button_cc, fader_cc) in mute_buttons {
-            mute_map.insert(format!("cc_{}", button_cc), *fader_cc);
-        }
-
-        Config {
-            midi_controls: MidiControlsConfig {
-                sinks: sinks_map,
-                applications: apps_map,
-                mute_buttons: mute_map,
-            },
-            audio: AudioConfig {
-                use_pipewire: Some(use_pipewire),
-                default_sink: Some(default_sink.to_string()),
-                volume_curve: Some(volume_curve.to_string()),
-                debounce_ms: Some(debounce_ms),
-                applications_sink_search: Some(applications_sink_search),
-            },
-            ui: UiConfig {
-                window_width: Some(window_width),
-                window_height: Some(window_height),
-                theme: Some(theme.to_string()),
-                show_console: Some(show_console),
-                max_console_lines: Some(max_console_lines),
-                show_cc_assignments: Some(show_cc_assignments),
-                show_device_health: Some(show_device_health),
-                show_graph: Some(show_graph),
-                show_spectrum: Some(show_spectrum),
-                spectrum_stereo_mode: Some(spectrum_stereo_mode),
-                spectrum_show_waterfall: Some(spectrum_show_waterfall),
-                spectrum_show_labels: Some(spectrum_show_labels),
-                spectrum_color_palette: Some(spectrum_color_palette.to_string()),
-                spectrum_sink_name: Some(spectrum_sink_name.to_string()),
-                enable_tray: Some(enable_tray),
-                close_to_tray: Some(close_to_tray),
-                start_minimized: Some(start_minimized),
-            },
-            logging: LoggingConfig {
-                enabled: Some(logging_enabled),
-                log_level: Some(log_level.to_string()),
-                timestamps: Some(timestamps),
-                log_fader_events: Some(log_fader_events),
-                log_device_info: Some(log_device_info),
-            },
-            presets: presets
-                .iter()
-                .map(|(name, values)| PresetConfig {
-                    name: name.clone(),
-                    values: values
-                        .iter()
-                        .map(|(cc, value)| (format!("cc_{}", cc), *value))
-                        .collect(),
-                })
-                .collect(),
-            active_preset,
-        }
-    }
+/// A TOML string literal, so names containing quotes or backslashes can't corrupt the file.
+fn quoted(value: &str) -> String {
+    toml::Value::String(value.to_string()).to_string()
 }

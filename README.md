@@ -1,58 +1,95 @@
-# nanoKontrol2 MIDI Volume Controller for PipeWire
+<div align="center">
 
-A Rust application that allows you to control PipeWire audio volume using faders on a Korg nanoKontrol2 MIDI controller. Features a real-time UI showing fader positions, a spectrum analyzer, and waterfall display.
+<img src="assets/logo.png" width="96" alt="">
 
-## Screenshots
+# nanoKontrol2 Volume Controller
 
-![Control Panel](images/image1.png)
-![Settings Panel](images/image2.png)
-![MIDI SKETCH](images/image4.png)
-![Console Panel](images/image3.png)
+**Physical faders for your Linux desktop.**
+Control PipeWire sinks and individual apps from a Korg nanoKONTROL2.
+
+[![CI](https://github.com/xicopitz/rustkorg/actions/workflows/ci.yml/badge.svg)](https://github.com/xicopitz/rustkorg/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+<img src="images/mixer.png" width="820" alt="Mixer page: a stereo spectrum above channel strips for two sinks and three apps">
+
+</div>
 
 ## Features
 
-- **Control audio volume** with nanoKontrol2 faders
-- **Multi-input app control** — a single fader controls ALL tabs/streams of an application (e.g., all Firefox tabs) routed to the configured sink
-- **Input count display** — shows `(N inputs)` next to app faders indicating how many active streams are being controlled
-- **Mute/unmute** with button support and LED feedback
-- **Visual display** with volume bars and percentage
-- **Real-time audio spectrum analyzer** with frequency visualization
-- **Waterfall display** showing spectrum history over time
-- **Stereo spectrum support** with separate left and right channel analysis
-- **Multiple visualization modes** including bar graph and waterfall display
-- **Settings panel** to configure MIDI mappings and audio preferences
-- **Hot-reload** — settings are applied immediately without restarting the app
-- **Console output** with timestamped MIDI events and logging
-- **Real-time synchronization** between device and UI
-- **Customizable UI themes** for personalized appearance
-- **Configurable volume curves** for precise control mapping
-- **Debounce controls** to optimize responsiveness
-- **Device availability tracking** for connected sinks and applications
-- **MIDI UI reference panel** showing nanoKontrol2 layout
+- **One fader per sink or app.** An app's fader moves all its streams together, such as every Firefox tab.
+- **Mute from either side.** Use the controller's buttons or the screen; the button LEDs follow.
+- **Volume presets.** Save the current levels and recall them later.
+- **Live spectrum.** Stereo bars with peak hold, plus an optional waterfall.
+- **Routing view.** See which app plays into which sink and output.
+- **Runs in the tray.** The controller keeps working with the window closed.
 
-## Requirements
+## Install
 
-- Linux system with PipeWire audio server
-- Korg nanoKontrol2 MIDI controller (USB connection)
-- Rust 1.70+ (for building from source)
+You need Linux with PipeWire and its PulseAudio service (`pactl`), and [Rust](https://rustup.rs) 1.100 or later.
 
-## Installation
+### Just the app
+
+On Debian or Ubuntu:
 
 ```bash
-chmod +x setup.sh
-./setup.sh
+sudo apt install pkg-config libpulse-dev libudev-dev libasound2-dev libdbus-1-dev \
+  libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+git clone https://github.com/xicopitz/rustkorg.git
+cd rustkorg
+cargo run --release
 ```
 
-Or build manually:
+### Full setup
 
 ```bash
-cargo build --release
-./target/release/korg-midi-volume
+./setup.sh             # install or update
+./setup.sh uninstall
 ```
+
+This installs missing build packages, the app and its launcher. It also sets up services that create the virtual sinks at login and restart PipeWire after sleep.
+
+> [!WARNING]
+> The full setup is written for one machine. [`sinks.sh`](sinks.sh) names a specific Sound Blaster Z card, changes its mixer settings and sets the default output and microphone. [`custom-audio.service`](systemd/custom-audio.service) expects the repository at `~/personal/rustkorg`. Edit both before running it.
+
+## Getting started
+
+1. Plug in the nanoKONTROL2 and start the app. The status bar shows **Controller connected**.
+2. Open **Settings › Mappings** and give each fader a sink or app name. **Auto-assign** gives every app that is playing a free control.
+3. Changes work right away. Press **Save** to keep them.
+
+**App fader says "offline"?** No stream that is playing matches its name. Start playback, then compare the name with the one on the Routing page, or use **Auto-assign**. Part of the name is enough, and upper or lower case doesn't matter.
+
+### Controller numbers
+
+Each control sends a CC number, which is what you map. **Settings › Mappings › Show layout** opens this picture in the app.
+
+<img src="assets/korg_detailed.png" width="576" alt="nanoKONTROL2 with the CC number of every control">
+
+| Control | CC, left to right |
+|---|---|
+| Faders | 0–7 |
+| Knobs | 16–23 |
+| S buttons | 32–39 |
+| M buttons | 48–55 |
+| R buttons | 64–71 |
+
+## Screenshots
+
+| Routing | Settings |
+|---|---|
+| ![Routing page: apps linked to sinks and hardware](images/routing.png) | ![Settings page: fader mappings](images/settings.png) |
+
+Five themes are included: the default above and these four.
+
+| Midnight | Ocean |
+|---|---|
+| ![Midnight theme](images/theme-midnight.png) | ![Ocean theme](images/theme-ocean.png) |
+| **Sunset** | **Light** |
+| ![Sunset theme](images/theme-sunset.png) | ![Light theme](images/theme-light.png) |
 
 ## Configuration
 
-The configuration file is located at `~/.bin/audio/nanokontrol2/config.toml` (preferred) or `config.toml` in the project directory.
+Everything can be changed in Settings. The file behind it is `~/.bin/audio/nanokontrol2/config.toml`:
 
 ```toml
 [midi_controls.sinks]
@@ -60,42 +97,35 @@ cc_0 = "master_sink"
 cc_1 = "comms_sink"
 
 [midi_controls.applications]
-cc_16 = "chrome"
-cc_17 = "firefox"
+cc_16 = "firefox"
 
 [midi_controls.mute_buttons]
-cc_48 = 0
-cc_49 = 1
+cc_48 = 0                    # button CC 48 mutes fader CC 0
 
 [audio]
-default_sink = "master_sink"
-volume_control_mode = "pipewire-api"
-debounce_ms = 0
+volume_curve = "linear"
+debounce_ms = 10
 ```
 
-### Key settings
+| `volume_curve` | Behaviour |
+|---|---|
+| `linear` | Volume matches the fader position |
+| `logarithmic` | Finer control at low volume |
+| `soft-takeover` | The fader takes effect once it reaches the current volume, so there are no jumps |
+| `inertia` | Smooths out fast moves |
 
-- **`default_sink`** — All application volume operations are filtered to this sink. Only streams routed to this sink will respond to the app fader.
-- **`volume_control_mode`** — Use `"pipewire-api"` for direct control.
-
-## Usage
-
-1. Connect nanoKontrol2 via USB
-2. Run the application
-3. Move faders to control volume
-4. Use mute buttons for quick mute/unmute
-5. Configure in Settings tab as needed — changes are applied immediately
-
-### Virtual Sink Setup
-
-For flexible routing, create virtual sinks with `sinks.sh` (`setup.sh install` also runs it at login, after PipeWire restarts, and on resume):
+## Development
 
 ```bash
-./sinks.sh
+cargo test
+# Also render every page offscreen; needs a GPU or Mesa's software Vulkan
+SCREENSHOT_DIR=/tmp cargo test -- --ignored --test-threads=1
 ```
 
-This creates `master_sink` and `comms_sink` virtual sinks, both loopbacked to your physical audio output. Set `default_sink = "master_sink"` in config to control all app streams routed through the master sink.
+The images above come from that second command and use sample data. [`architecture.md`](architecture.md) explains how the code fits together.
+
+Built with [GPUI Kit](https://crates.io/crates/gpui-kit), [midir](https://crates.io/crates/midir) and [RustFFT](https://crates.io/crates/rustfft).
 
 ## License
 
-MIT
+[MIT](LICENSE)
